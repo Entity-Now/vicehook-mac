@@ -262,10 +262,13 @@ size_t scanNatives() {
 // ---------------------------------------------------------------------------
 // Scripts (fibers on the game's script update thread)
 // ---------------------------------------------------------------------------
+constexpr size_t kScriptStackSize = 1 << 20;
+
 struct Script {
     HMODULE module;
     void (*main)();
-    void* fiber = nullptr;
+    void* stack = nullptr;
+    void* sp = nullptr;
     ULONGLONG wakeAt = 0;
     bool dead = false;
 };
@@ -275,18 +278,94 @@ std::vector<Script*> g_scripts;
 std::vector<Script*> g_pending;  // registered, picked up at the next tick
 Script* g_current;
 void asScript(void (*fn)());  // below: ViceHook's own native calls outside any script
-void* g_tickFiber;
+void* g_tickSp;
 DWORD g_tickThread;
 
-void WINAPI scriptEntry(void* p) {
-    auto s = static_cast<Script*>(p);
+extern "C" void vhSwapCtx(void** fromSp, void* toSp);
+
+__asm__(
+    ".text\n"
+    ".globl vhSwapCtx\n"
+    "vhSwapCtx:\n"
+    "    pushq %gs:0x08\n"
+    "    pushq %gs:0x10\n"
+    "    pushq %rbx\n"
+    "    pushq %rbp\n"
+    "    pushq %rdi\n"
+    "    pushq %rsi\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    subq $160, %rsp\n"
+    "    movdqu %xmm6,   0(%rsp)\n"
+    "    movdqu %xmm7,  16(%rsp)\n"
+    "    movdqu %xmm8,  32(%rsp)\n"
+    "    movdqu %xmm9,  48(%rsp)\n"
+    "    movdqu %xmm10, 64(%rsp)\n"
+    "    movdqu %xmm11, 80(%rsp)\n"
+    "    movdqu %xmm12, 96(%rsp)\n"
+    "    movdqu %xmm13, 112(%rsp)\n"
+    "    movdqu %xmm14, 128(%rsp)\n"
+    "    movdqu %xmm15, 144(%rsp)\n"
+    "    movq %rsp, (%rcx)\n"
+    "    movq %rdx, %rsp\n"
+    "    movdqu   0(%rsp), %xmm6\n"
+    "    movdqu  16(%rsp), %xmm7\n"
+    "    movdqu  32(%rsp), %xmm8\n"
+    "    movdqu  48(%rsp), %xmm9\n"
+    "    movdqu  64(%rsp), %xmm10\n"
+    "    movdqu  80(%rsp), %xmm11\n"
+    "    movdqu  96(%rsp), %xmm12\n"
+    "    movdqu 112(%rsp), %xmm13\n"
+    "    movdqu 128(%rsp), %xmm14\n"
+    "    movdqu 144(%rsp), %xmm15\n"
+    "    addq $160, %rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rsi\n"
+    "    popq %rdi\n"
+    "    popq %rbp\n"
+    "    popq %rbx\n"
+    "    popq %gs:0x10\n"
+    "    popq %gs:0x08\n"
+    "    ret\n"
+);
+
+void scriptEntry() {
+    Script* s = g_current;
     __try {
         s->main();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         vhLog("script of module %p faulted (0x%08X) and was stopped", s->module, GetExceptionCode());
     }
     s->dead = true;
-    for (;;) SwitchToFiber(g_tickFiber);
+    for (;;) vhSwapCtx(&s->sp, g_tickSp);
+}
+
+bool initScriptStack(Script* s) {
+    s->stack = VirtualAlloc(nullptr, kScriptStackSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!s->stack) return false;
+    uintptr_t stackBase = reinterpret_cast<uintptr_t>(s->stack) + kScriptStackSize;
+    uintptr_t stackLimit = reinterpret_cast<uintptr_t>(s->stack);
+    uintptr_t sp = stackBase & ~uintptr_t(15);
+    sp -= 32;  // Win64 shadow space
+    sp -= 8;
+    *reinterpret_cast<uint64_t*>(sp) = 0;  // dummy return address
+    sp -= 8;
+    *reinterpret_cast<uint64_t*>(sp) = reinterpret_cast<uintptr_t>(&scriptEntry);
+    sp -= 8;
+    *reinterpret_cast<uint64_t*>(sp) = stackBase;   // gs:[0x08]
+    sp -= 8;
+    *reinterpret_cast<uint64_t*>(sp) = stackLimit;  // gs:[0x10]
+    sp -= 8 * 8;  // 8 GPRs (rbx, rbp, rdi, rsi, r12..r15)
+    memset(reinterpret_cast<void*>(sp), 0, 8 * 8);
+    sp -= 160;    // xmm6..xmm15
+    memset(reinterpret_cast<void*>(sp), 0, 160);
+    s->sp = reinterpret_cast<void*>(sp);
+    return true;
 }
 
 std::mutex g_kbLock;
@@ -449,7 +528,7 @@ void purgeDead() {
     std::lock_guard<std::mutex> lock(g_scriptsLock);
     for (auto it = g_scripts.begin(); it != g_scripts.end();) {
         if ((*it)->dead) {
-            if ((*it)->fiber) DeleteFiber((*it)->fiber);
+            if ((*it)->stack) VirtualFree((*it)->stack, 0, MEM_RELEASE);
             delete *it;
             it = g_scripts.erase(it);
         } else {
@@ -464,15 +543,12 @@ void runScripts() {
         for (auto s : g_pending) g_scripts.push_back(s);
         g_pending.clear();
     }
-    g_tickFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
-    if (!g_tickFiber) return;
     ULONGLONG now = GetTickCount64();
     for (auto s : g_scripts) {
         if (s->dead || now < s->wakeAt) continue;
-        if (!s->fiber) s->fiber = CreateFiber(1 << 20, scriptEntry, s);
-        if (!s->fiber) { s->dead = true; continue; }
+        if (!s->sp && !initScriptStack(s)) { s->dead = true; continue; }
         g_current = s;
-        SwitchToFiber(s->fiber);
+        vhSwapCtx(&g_tickSp, s->sp);
         g_current = nullptr;
     }
     purgeDead();
@@ -1137,7 +1213,7 @@ DWORD WINAPI start(void*) {
 
 }  // namespace
 
-bool scriptCanWait() { return GetCurrentThreadId() == g_tickThread && g_current && g_current->fiber; }
+bool scriptCanWait() { return GetCurrentThreadId() == g_tickThread && g_current && g_current->sp; }
 
 // ---------------------------------------------------------------------------
 // Exports
@@ -1169,9 +1245,9 @@ VH_API void unloadHandlerRegister(HMODULE module, void (*handler)()) {
 
 VH_API void scriptWait(DWORD ms) {
     Script* s = g_current;
-    if (!s || !s->fiber || GetCurrentFiber() != s->fiber) return;  // not inside a script fiber (an unload handler: no fiber)
+    if (!s || !s->sp || GetCurrentThreadId() != g_tickThread) return;
     s->wakeAt = GetTickCount64() + ms;
-    SwitchToFiber(g_tickFiber);
+    vhSwapCtx(&s->sp, g_tickSp);
 }
 
 namespace {
