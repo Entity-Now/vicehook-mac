@@ -390,6 +390,23 @@ void paintArea(ID2D1RenderTarget* rt, IDWriteFactory* dw, IWICImagingFactory* wi
 
 // ---- Software painting (no Direct2D DC render target) ---------------------
 // The DIB is top-down 32-bit premultiplied BGRA, as UpdateLayeredWindow takes it.
+
+using WinMacOverlayFn = void(__stdcall*)(uint32_t win_w, uint32_t win_h, int32_t x, int32_t y,
+                                         uint32_t w, uint32_t h, uint32_t pitch, const uint8_t* bgra);
+static WinMacOverlayFn g_winmacOverlay = nullptr;
+static bool g_winmacChecked = false;
+static WinMacOverlayFn getWinMacOverlay() {
+    if (!g_winmacChecked) {
+        g_winmacChecked = true;
+        HMODULE exe = GetModuleHandleW(nullptr);
+        if (exe) {
+            g_winmacOverlay = reinterpret_cast<WinMacOverlayFn>(
+                GetProcAddress(exe, "winmac_external_overlay_submit"));
+            if (g_winmacOverlay) vhLog("overlay: using WinMac Metal panel bridge (no Win32 overlay window)");
+        }
+    }
+    return g_winmacOverlay;
+}
 struct Soft {
     uint32_t* px = nullptr;  // the DIB: the box being painted
     int w = 0, h = 0;        // its size
@@ -1160,8 +1177,12 @@ DWORD WINAPI overlayThread(void*) {
             HWND o = g_owner.load();
             if (o && IsWindow(o) && !IsIconic(o)) paintOn = o;
         }
+        const auto wmOverlay = getWinMacOverlay();
         if (!want) {
-            if (shown) ShowWindow(overlay, SW_HIDE);
+            if (shown) {
+                if (wmOverlay) wmOverlay(0, 0, 0, 0, 0, 0, 0, nullptr);
+                else if (overlay) ShowWindow(overlay, SW_HIDE);
+            }
             shown = false;
             // Say why the menu can't be seen, once per reason and window in front. Another program being in front is
             // routine (alt-tab), so that is logged a few times only; anything else a few more.
@@ -1181,21 +1202,29 @@ DWORD WINAPI overlayThread(void*) {
                       over[0] ? "; over the game: " : "", over);
             }
             if (!paintOn) continue;
-        } else if (want != target || !overlay || !IsWindow(overlay)) {
+        } else if (want != target || (!wmOverlay && (!overlay || !IsWindow(overlay)))) {
             if (overlay) DestroyWindow(overlay);
-            overlay = makeOverlay(wc.hInstance, wineX11() ? want : nullptr);
-            shown = false;
-            excluded = false;  // a new window starts visible to capture
-            scalerAt = 0;      // and is checked for a scaler at once
-            if (!overlay) {
-                target = nullptr;
-                continue;
+            if (wmOverlay) {
+                overlay = nullptr;
+                shown = false;
+                excluded = false;
+                scalerAt = 0;
+                target = want;
+            } else {
+                overlay = makeOverlay(wc.hInstance, wineX11() ? want : nullptr);
+                shown = false;
+                excluded = false;  // a new window starts visible to capture
+                scalerAt = 0;      // and is checked for a scaler at once
+                if (!overlay) {
+                    target = nullptr;
+                    continue;
+                }
+                target = want;
             }
-            target = want;
         }
 
         // A scaler showing the game (looked for once a second): out of its capture, over its picture.
-        if (want && now - scalerAt >= 1000) {
+        if (want && !wmOverlay && now - scalerAt >= 1000) {
             scalerAt = now;
             scaler = findScaler(target);
             if (scaler != loggedScaler) {
@@ -1244,7 +1273,7 @@ DWORD WINAPI overlayThread(void*) {
         if (!newList && shown && !moved && !again && !snap && !repaintAll) {
             // Kept above the game: a window made topmost after this one (a scaler's picture) would cover it. Raised
             // only then: raising it every half second moved it in the z-order for nothing.
-            if (now - raisedAt >= 500) {
+            if (!wmOverlay && now - raisedAt >= 500) {
                 raisedAt = now;
                 if (coveredAbove(overlay))
                     SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1263,7 +1292,10 @@ DWORD WINAPI overlayThread(void*) {
             sw.fw = w;
             sw.fh = h;
             if (!softBounds(sw, wic, items, &box)) {
-                if (shown) ShowWindow(overlay, SW_HIDE);
+                if (shown) {
+                    if (wmOverlay) wmOverlay(0, 0, 0, 0, 0, 0, 0, nullptr);
+                    else if (overlay) ShowWindow(overlay, SW_HIDE);
+                }
                 shown = false;
                 continue;
             }
@@ -1351,6 +1383,19 @@ DWORD WINAPI overlayThread(void*) {
 
         if (g_snapAsked.exchange(false)) saveSnapshot(wic, dibBits, bw, bh, POINT{box.left, box.top});
         if (!want) continue;  // painted for the snapshot only: the game can't be seen
+
+        if (wmOverlay) {
+            wmOverlay(static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                      static_cast<int32_t>(box.left), static_cast<int32_t>(box.top),
+                      static_cast<uint32_t>(bw), static_cast<uint32_t>(bh),
+                      static_cast<uint32_t>(bw * 4), static_cast<const uint8_t*>(dibBits));
+            failures = 0;
+            shown = true;
+            lastWhy = Why::Ok;
+            painted = items;
+            paintedBoxes.swap(boxes);
+            continue;
+        }
 
         POINT src{0, 0};
         POINT dst{org.x + box.left, org.y + box.top};
