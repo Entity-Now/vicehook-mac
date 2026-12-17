@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Writes menu/spawnlist.h: ViceMenu's spawn lists and vehicle looks options.
 
-    python tools/spawnlist.py INDEX.tsv NAMES.txt VEHPARTS.json [LOOKNAMES.tsv]
+    python tools/spawnlist.py INDEX.tsv VEHPARTS.json [LOOKNAMES.tsv]
 
-INDEX.tsv is a vicerpf archive index (%LOCALAPPDATA%/vicerpf/index/*.tsv), NAMES.txt vicerpf's name list
-(%LOCALAPPDATA%/vicerpf/names.txt), VEHPARTS.json the save editor's vehparts.json. The header is committed,
+INDEX.tsv is a vicerpf archive index (%LOCALAPPDATA%/vicerpf/index/*.tsv), built with vicerpf's name list, so its
+entries carry names; VEHPARTS.json is the save editor's vehparts.json. The header is committed,
 so building ViceHook does not need any of them. LOOKNAMES.tsv (slot, option, recipe_id, name, evidence, confidence)
 names more Looks options, where VEHPARTS.json has no name: the window tint, neon and rim names are the game's own shop
 item names (the story item catalogue links each item to its part id). Its Wheels rows are skipped: those options are
@@ -17,7 +17,7 @@ import csv
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 M64 = (1 << 64) - 1
 
@@ -69,13 +69,29 @@ for n, k in [("player_story000_00", 0x6B13B6B43F959856), ("prop_am_gurney_01a", 
     assert name64(n) == k, (n, hex(name64(n)))
 
 VEH = re.compile(r"^levels\.rpf/levels/americas/vehicles/vehicles_((?!mods)[a-z0-9_-]+)\.rpf/([a-z0-9]+)\.zft$")
-PROP = re.compile(r"^levels\.rpf/levels/americas/props/([a-z0-9_]+)/([a-z0-9_]+)\.rpf/(prop_[a-z0-9_]+)\.(zft|zdr)$")
-# Ped models: whole characters, never their clothing parts (those carry a body type such as _fr1_ / _mr1_).
-PED = re.compile(r"^(a|s|g|u|cs|ig|player)_[a-z0-9_]+_[0-9]{2}$")
-PART = re.compile(r"_[mf][a-z]1_")
+# Every model under props/ and vegetation/ (prop_, prefab_, mint_, veg_, rock_ ...): category, archive, name
+# The two packs the story loads (core_restofworld, shared_minigame000) hold 369 more under the same folders.
+PROP = re.compile(r"^(?:levels\.rpf|pack/[a-z0-9_]+/[a-z0-9_]+\.rpf)/levels/americas/(?:props|(vegetation))/([a-z0-9_]+)/(?:[a-z0-9_/]+/)?([a-z0-9_]+)\.rpf/([a-z0-9_]+)\.(zft|zdr)$")
+# Low-detail copies (_lod, slod_, batchlod, flatlod ...); a word match, so veg_pot_philodendron_01 stays.
+# The flat stand-ins the game draws for plants far away (veg_bush_lrg_01_imposter): models of their own, listed apart.
+CARD = re.compile(r"^levels\.rpf/levels/americas/vegetation/imposters\.rpf/([a-z0-9_]+)\.(zft|zdr)$")
+LOD = re.compile(r"(^|[_/])s?lod|lod(\d+)?(_[a-z0-9]+)?$|batch_?s?lod")
+# Ped models: the game's character kits, one per ped model: spawning one by its key makes that ped. A kit the name
+# list has no name for is listed by its key. The animal skeletons in metaped_fragments with no kit of their own
+# (a_c_alligator_01 and 46 more) are not models: the game refused each one tried (in game 2026-12-16).
+KIT = re.compile(r"^packs\.rpf/packs/base/data/character_kits_streamed\.rpf/([a-z0-9_]+)$")
+UNNAMED = re.compile(r"^[0-9a-f]{16}$")
+# (prefix, category). The first prefix a name starts with wins; prefixes with fewer than 20 models go to "More".
 PED_GROUPS = [("a_f_", "Ambient women"), ("a_m_", "Ambient men"), ("s_f_", "Service women"), ("s_m_", "Service men"),
-              ("g_", "Gangs"), ("cs_", "Story characters"), ("u_", "Story characters"), ("ig_", "Story characters"),
-              ("player_", "Leads")]
+              ("g_", "Gangs"), ("player_", "Leads"), ("cs_", "Story characters"), ("csc_", "Story scene characters (csc)"),
+              ("m_", "Mission characters (m)"), ("ie_", "Encounter characters (ie)"), ("cmp_", "Characters (cmp)"),
+              ("ex_", "Extras (ex)"), ("cti_", "Characters (cti)"), ("sws_", "Characters (sws)"), ("com_", "Characters (com)"),
+              ("shops_", "Mannequins"), ("crm_", "Animals: mammals"), ("crb_", "Animals: birds"), ("crf_", "Animals: fish"),
+              ("crr_", "Animals: reptiles"), ("cra_", "Animals: frogs and toads"), ("crc_", "Animals: crabs")]
+def ped_group(n):
+    return next((g for p, g in PED_GROUPS if n.startswith(p)), "More characters")
+
+
 # Vehicle part slots the menu offers (slot joaat -> label), from the save editor's vehparts.json.
 LOOKS = [("6111a819", "Paint 1"), ("0ee0d415", "Paint 2"), ("af7c31ec", "Paint 3"), ("6b7cd98d", "Paint 4"),
          ("fcc27e2b", "Paint 5"), ("8fa5bfc6", "Window tint"), ("e709e2d2", "Neon"), ("975ac445", "Wheels"),
@@ -86,22 +102,47 @@ def nice(s):
     return s.replace("_", " ").capitalize()
 
 
-def main(index, names, vehparts, looknames=None):
+def main(index, vehparts, looknames=None):
     vehicles, props = defaultdict(set), defaultdict(lambda: defaultdict(set))
+    seen_props, left_out = set(), Counter()
+    # Every model file under props/ and vegetation/, so the count can be checked: the rest are low-detail copies,
+    # far-away plant cards (vegetation/imposters.rpf) and collision meshes.
+    every = re.compile(r"/levels/americas/(?:props|vegetation)/.*/([a-z0-9_]+)\.(zft|zdr)$")
     with open(index, encoding="utf-8") as f:
         for line in f:
             path = line.split("\t", 1)[0]
             if m := VEH.match(path):
                 vehicles[m[1]].add(m[2])
-            elif (m := PROP.match(path)) and "lod" not in m[2] + m[3]:
-                props[m[1]][m[2]].add(m[3])
-    peds = defaultdict(set)
-    with open(names, encoding="utf-8") as f:
-        for n in map(str.strip, f):
-            if PED.match(n) and not PART.search(n):
-                group = next((g for p, g in PED_GROUPS if n.startswith(p)), None)
-                if group:
-                    peds[group].add(n)
+                continue
+            if (c := CARD.match(path)) and not LOD.search(c[1]) and c[1] not in seen_props:
+                seen_props.add(c[1])
+                props["vegetation far-away cards"]["imposters"].add(c[1])
+                continue
+            if (e := every.search(path)) and not PROP.match(path):
+                left_out["other"] += 1
+            elif e and LOD.search(path.rsplit("/", 2)[1] + "/" + e[1]):
+                left_out["low-detail copies"] += 1
+            elif e and e[1].startswith("collision_"):
+                left_out["collision meshes"] += 1
+            if (m := PROP.match(path)) and not LOD.search(m[3] + "/" + m[4]) and not m[4].endswith("_hi") \
+                    and not m[4].startswith("collision_") and m[4] not in seen_props:
+                seen_props.add(m[4])  # once, in the first archive that holds it
+                props[("vegetation " if m[1] else "") + m[2]][m[3]].add(m[4])
+    peds, kits = defaultdict(set), set()
+    with open(index, encoding="utf-8") as f:
+        for line in f:
+            path = line.split("\t", 1)[0]
+            if m := KIT.match(path):
+                kits.add(m[1])
+    for n in kits:
+        if UNNAMED.match(n):
+            peds["Unnamed (by key)"].add(n)
+        else:
+            peds[ped_group(n)].add(n)
+    for g in [g for g in peds if g in dict(PED_GROUPS).values() and g != "Unnamed (by key)"]:
+        prefix = next(p for p, t in PED_GROUPS if t == g)
+        if len(peds[g]) < 20 and not g.startswith("Animals") and prefix not in ("player_", "shops_"):
+            peds["More characters"] |= peds.pop(g)
     vp = json.load(open(vehparts, encoding="utf-8"))
     parts, pnames, rims = vp["slots"], vp.get("names", {}), []   # names: the paint colours' (save editor's schema/vehparts.py)
     if looknames:
@@ -128,7 +169,8 @@ def main(index, names, vehparts, looknames=None):
             arr = f"kM{counter[0]}"
             counter[0] += 1
             out.append(f"inline const SpawnModel {arr}[] = {{")
-            out.extend(f'    {{"{n}", 0x{name64(n):016X}ull}},' for n in sorted(ns))
+            # a model with no name is listed by its key, which is the name64 of the name nobody knows
+            out.extend(f'    {{"{n}", 0x{int(n, 16) if UNNAMED.match(n) else name64(n):016X}ull}},' for n in sorted(ns))
             out.append("};")
             refs.append(f'{{"{title}", {arr}, {len(ns)}}}')
         arr = f"kG{counter[0]}"
@@ -143,7 +185,7 @@ def main(index, names, vehparts, looknames=None):
         arr, n = group_table([(nice(a.removeprefix("am_")), ps) for a, ps in sorted(archives.items())])
         shelves.append(f'{{"{nice(cat)}", {arr}, {n}}}')
     out.append("inline const SpawnShelf kProps[] = {" + ", ".join(shelves) + "};")
-    order = list(dict.fromkeys(g for _, g in PED_GROUPS))
+    order = list(dict.fromkeys([g for _, g in PED_GROUPS] + ["More characters", "Unnamed (by key)"]))
     arr, n = group_table([(g, peds[g]) for g in order if peds[g]])
     out.append(f'inline const SpawnShelf kPeds = {{"Peds", {arr}, {n}}};')
     out.append("")
@@ -160,8 +202,9 @@ def main(index, names, vehparts, looknames=None):
     open("menu/spawnlist.h", "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
     print(f"vehicles {sum(map(len, vehicles.values()))} in {len(vehicles)} classes, "
           f"props {sum(len(p) for a in props.values() for p in a.values())} in {len(props)} categories, "
-          f"peds {sum(map(len, peds.values()))}, looks {len(looks)} slots")
+          f"peds {sum(map(len, peds.values()))} in {len(peds)} categories, looks {len(looks)} slots")
+    print("model files left out of props: " + ", ".join(f"{n} {k}" for k, n in sorted(left_out.items())))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:4])

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ViceHook CXX C)
+project(ViceHook CXX C ASM_MASM)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "ViceHook is x64 only")
@@ -13,7 +13,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no VC
 include(FetchContent)
 FetchContent_Declare(minhook
   GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
-  GIT_TAG v1.3.3)
+  GIT_TAG 9fbd087432700d73fc571118d6a9697a36443d88)  # v1.3.3, by commit: a tag can be moved, and releases are attested
 FetchContent_GetProperties(minhook)
 if(NOT minhook_POPULATED)
   FetchContent_Populate(minhook)  # v1.3.3 has no CMake build of its own
@@ -42,7 +42,7 @@ target_include_directories(lua54 PUBLIC ${lua_SOURCE_DIR}/src)
 # The stock interpreter, source unchanged, to run a mod's offline tests (template-lua/README.md): build/Release/lua.exe
 add_executable(lua ${LUA_SOURCES} ${lua_SOURCE_DIR}/src/lua.c)
 
-# The version info Windows shows for ViceHook.dll and ViceMenu.asi (src/versioninfo.rch): the version is read from
+# The version info Windows shows for ViceHook.dll, ViceMenu.asi and the loader (src/versioninfo.rch): the version is read from
 # kHookVersion in src/core.cpp, the one place it is set, into build/generated/vh_version.h.
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/src/core.cpp VH_VERSION_LINE
   REGEX "^constexpr uint32_t kHookVersion = 0x[0-9A-Fa-f]+")
@@ -54,15 +54,58 @@ math(EXPR VH_VERSION_MAJOR "0x${CMAKE_MATCH_1}" OUTPUT_FORMAT DECIMAL)
 math(EXPR VH_VERSION_MINOR "0x${CMAKE_MATCH_2}" OUTPUT_FORMAT DECIMAL)
 math(EXPR VH_VERSION_PATCH "0x${CMAKE_MATCH_3}" OUTPUT_FORMAT DECIMAL)
 configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/vh_version.h @ONLY)
+# menu/vh.lua (the parts of vh written in Lua: vh.ui, vh.settings) as bytes for menu/luahost.cpp, made again when it changes
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS menu/vh.lua)
+file(READ menu/vh.lua VH_LUA_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," VH_LUA_HEX "${VH_LUA_HEX}")
+# lang/*.txt (ViceMenu's languages) the same way, as one list for menu/menu.cpp
+file(GLOB VH_LANG_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lang/*.txt)
+set(VH_LANGS "// Made by CMakeLists.txt from lang/*.txt. Do not edit.\n")
+set(VH_LANG_LIST "")
+set(VH_LANG_N 0)
+foreach(f ${VH_LANG_FILES})
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${f})
+  file(READ ${f} hex HEX)
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," hex "${hex}")
+  string(APPEND VH_LANGS "static const unsigned char kLang${VH_LANG_N}[] = {${hex}0};\n")
+  string(APPEND VH_LANG_LIST "reinterpret_cast<const char*>(kLang${VH_LANG_N}), ")
+  math(EXPR VH_LANG_N "${VH_LANG_N} + 1")
+endforeach()
+string(APPEND VH_LANGS "static const char* const kShippedLangs[] = {${VH_LANG_LIST}nullptr};\n")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/vh_langs.h "${VH_LANGS}")
+# menu/mods/<id>/ (Lua mods built into ViceMenu: manifest.ini and main.lua each) the same way, for menu/menu.cpp
+set(VH_BUILTINS "// Made by CMakeLists.txt from menu/mods/. Do not edit.\n")
+set(VH_BUILTIN_LIST "")
+foreach(id time)
+  foreach(part manifest main)
+    if(part STREQUAL "manifest")
+      set(f ${CMAKE_CURRENT_SOURCE_DIR}/menu/mods/${id}/manifest.ini)
+    else()
+      set(f ${CMAKE_CURRENT_SOURCE_DIR}/menu/mods/${id}/main.lua)
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${f})
+    file(READ ${f} hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," hex "${hex}")
+    string(APPEND VH_BUILTINS "static const unsigned char kBuiltin_${id}_${part}[] = {${hex}0};\n")
+  endforeach()
+  string(APPEND VH_BUILTIN_LIST "{\"${id}\", reinterpret_cast<const char*>(kBuiltin_${id}_manifest), reinterpret_cast<const char*>(kBuiltin_${id}_main)}, ")
+endforeach()
+string(APPEND VH_BUILTINS "struct BuiltinMod { const char* id; const char* manifest; const char* main; };\n")
+string(APPEND VH_BUILTINS "static const BuiltinMod kBuiltinMods[] = {${VH_BUILTIN_LIST}};\n")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/vh_builtins.h "${VH_BUILTINS}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/vh_lua.h "// Made by CMakeLists.txt from menu/vh.lua. Do not edit.\nstatic const char kVhLua[] = {${VH_LUA_HEX}0};\n")
+
+# Compile the read-only UI texture decoder once for the overlay and its tests.
+add_library(gamepictures STATIC src/ttpf.cpp)
 
 # The loader: ViceHook.dll (+ ViceHook.lib, the import library plugins link to)
-add_library(ViceHook SHARED src/core.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp
+add_library(ViceHook SHARED src/core.cpp src/events.cpp src/menuapi.cpp src/hooks.cpp src/crash.cpp src/pipe.cpp src/overlay.cpp src/console.cpp src/rpfmods.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp src/visehost.cpp src/shvihost.cpp
   src/version.rc)
 target_include_directories(ViceHook PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(ViceHook PRIVATE minhook psapi)
+target_link_libraries(ViceHook PRIVATE minhook psapi gamepictures)
 target_compile_options(ViceHook PRIVATE /W4 /EHa)
-# Its build (getHookBuild, the first line of ViceHook.log): the commit (--exclude=*: never a tag, which release.ps1
-# makes after the build), and "release" only when tools/release.ps1 configures with -DVICEHOOK_RELEASE=ON (then OFF).
+# Its build (getHookBuild, the first line of ViceHook.log): the commit (--exclude=*: never a tag, which the release
+# workflow builds from), and "release" only when tools/release.ps1 configures with -DVICEHOOK_RELEASE=ON (then OFF).
 # shortcut: taken when CMake configures, so a build after a later commit or edit names the old one until CMake
 # configures again; release.ps1 always does. Move it to a build step if dev builds are handed out.
 option(VICEHOOK_RELEASE "Name ViceHook.dll a release build (tools/release.ps1 sets it)" OFF)
@@ -82,6 +125,37 @@ if(VICEHOOK_RELEASE)
   target_compile_definitions(ViceHook PRIVATE VH_RELEASE=1)
 endif()
 
+# The optional loader (loader/LOADER.md), shipped as a file of its own, never in the main zip: xinput1_4.dll beside a
+# layer's program with no mods loader of its own hands every XInput call on to the system's and loads ViceHook.dll
+# from the mods folder (loader/xinput1_4.cpp; VODKA: only the mods folder beside vodka.exe). Kerosene ships it too.
+# Built to build/loader/<config>/, not build/Release: the test exes there load xinput1_4.dll by name and would get it.
+# The conformance plugin (sdk/conformance): every export of sdk/abi/exports.txt there, and a set of them behaving.
+# A release asset of its own, for forks and other copies of the interface to run.
+add_library(ViceHookConformance SHARED sdk/conformance/conformance.cpp)
+set_target_properties(ViceHookConformance PROPERTIES SUFFIX ".asi")
+
+add_library(ViceHookLoader SHARED loader/xinput1_4.cpp loader/xinput1_4.def loader/xinput1_4.rc)
+target_include_directories(ViceHookLoader PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+set_target_properties(ViceHookLoader PROPERTIES OUTPUT_NAME xinput1_4  # $<CONFIG>: no second per-config folder
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/loader/$<CONFIG> ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/loader/$<CONFIG>)
+target_compile_options(ViceHookLoader PRIVATE /W4)
+# The proxy loaders (loader/proxy.cpp): the same, under the names other programs import. loader/gen is written by
+# tools/loadergen.py.
+foreach(proxy version winmm dinput8 dxgi)
+  # Its version info names ViceHook, not Microsoft: it stands in for the system DLL of its name and says so
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/proxy_${proxy}.rc
+    "#define VH_FILE_DESCRIPTION \"ViceHook loader: loads ViceHook.dll and passes calls on to the DLL it stands in front of\"\n"
+    "#define VH_INTERNAL_NAME \"ViceHookLoader\"\n#define VH_ORIGINAL_FILENAME \"${proxy}.dll\"\n"
+    "#include \"${CMAKE_SOURCE_DIR}/src/versioninfo.rch\"\n")
+  add_library(ViceHookLoader_${proxy} SHARED loader/proxy.cpp ${CMAKE_CURRENT_BINARY_DIR}/generated/proxy_${proxy}.rc
+              loader/gen/${proxy}.asm loader/gen/${proxy}.def)
+  target_include_directories(ViceHookLoader_${proxy} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  target_compile_definitions(ViceHookLoader_${proxy} PRIVATE PROXY_NAME=L"${proxy}" PROXY_INC="gen/${proxy}.inc")
+  set_target_properties(ViceHookLoader_${proxy} PROPERTIES OUTPUT_NAME ${proxy}
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/loader/$<CONFIG> ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/loader/$<CONFIG>/${proxy})
+  target_compile_options(ViceHookLoader_${proxy} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+endforeach()
+
 # The bundled cheat menu: ViceMenu.asi
 add_library(ViceMenu SHARED menu/menu.cpp menu/luahost.cpp menu/version.rc)
 target_include_directories(ViceMenu PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -97,24 +171,60 @@ target_compile_definitions(ViceMenu PRIVATE _CRT_SECURE_NO_WARNINGS)
 install(TARGETS ViceHook RUNTIME DESTINATION bin ARCHIVE DESTINATION SDK/lib)
 install(TARGETS ViceMenu RUNTIME DESTINATION bin)
 install(DIRECTORY sdk/inc/ DESTINATION SDK/inc)
-install(FILES README.md CHANGELOG.md LICENSE NOTICE.md docs/lua-api.md DESTINATION .)
+install(FILES README.md CHANGELOG.md LICENSE NOTICE.md STABILITY.md docs/lua-api.md DESTINATION .)
 # The manual the README links to, under the same docs/ paths
 install(FILES docs/INSTALL.md docs/VICEMENU.md docs/CONSOLE.md docs/PLUGINS.md docs/SHIPPING.md docs/BUILDING.md
-              docs/TEST-LOG.md docs/COMPAT.md docs/NEW-BUILD.md DESTINATION docs)
-install(FILES installer/install.ps1 installer/install.bat DESTINATION .)  # finds each layer's mods folder
+              docs/TEST-LOG.md docs/COMPAT.md docs/NEW-BUILD.md docs/LAUNCHERS.md DESTINATION docs)
+install(FILES installer/install.ps1 installer/install.bat installer/install.sh DESTINATION .)  # finds each layer's mods folder
+# The loader stays out of this zip: install.ps1 copies every .dll in bin\ into each mods folder, and a layer that loads
+# mods itself must not get it. Last, so it sees everything installed above.
+install(CODE [[
+  file(GLOB_RECURSE vh_loader "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/xinput1_4.dll")
+  if(vh_loader)
+    message(FATAL_ERROR "${vh_loader}: the loader must not be in the main release; it ships as a file of its own")
+  endif()
+]])
 
 # Offline check against a game dump: build/Release/selftest.exe <game_scarlett_master.exe>
 # (without an argument: the console's argument parser only)
-add_executable(selftest tests/selftest.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp)
-target_link_libraries(selftest PRIVATE minhook psapi)
+add_executable(selftest tests/selftest.cpp src/events.cpp src/menuapi.cpp src/hooks.cpp src/crash.cpp src/pipe.cpp src/overlay.cpp src/console.cpp src/rpfmods.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp src/visehost.cpp src/shvihost.cpp)
+target_link_libraries(selftest PRIVATE minhook psapi gamepictures)
 target_compile_options(selftest PRIVATE /EHa)
 
 # Plugin loading and hot reload with a stand-in plugin: build/Release/reloadtest.exe build/Release/testplugin.asi
+# The SDK header as plain C (tests/capi.c): it compiles as C11 and links against ViceHook.lib. Built, never run.
+add_library(capi SHARED tests/capi.c)
+set_target_properties(capi PROPERTIES SUFFIX ".asi" C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_link_libraries(capi PRIVATE ViceHook)
 add_library(testplugin SHARED tests/testplugin.cpp)
+# Plugins for ViceMenu's in-game self-test (part lua2): slow, faulting, crashing on request (tests/gameplug.cpp)
+foreach(kind slow fault crash)
+  add_library(vh-${kind} SHARED tests/gameplug.cpp)
+  string(TOUPPER ${kind} KIND)
+  target_compile_definitions(vh-${kind} PRIVATE GAMEPLUG_${KIND})
+  target_link_libraries(vh-${kind} PRIVATE ViceHook)
+  set_target_properties(vh-${kind} PROPERTIES SUFFIX ".asi")
+endforeach()
+# The crash report in a child process that dies: build/Release/crashtest.exe build/Release/testplugin.asi
+add_executable(crashtest tests/crashtest.cpp src/crash.cpp)
 set_target_properties(testplugin PROPERTIES SUFFIX ".asi")
-add_executable(reloadtest tests/reloadtest.cpp src/overlay.cpp src/console.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp)
-target_link_libraries(reloadtest PRIVATE minhook psapi)
+add_executable(reloadtest tests/reloadtest.cpp src/events.cpp src/menuapi.cpp src/hooks.cpp src/crash.cpp src/pipe.cpp src/overlay.cpp src/console.cpp src/rpfmods.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp src/visehost.cpp src/shvihost.cpp)
+target_link_libraries(reloadtest PRIVATE minhook psapi gamepictures)
 target_compile_options(reloadtest PRIVATE /EHa)
+
+# The VISE plugin host without the game: build/Release/visetest.exe build/Release/visestub.asi
+add_library(visestub SHARED tests/visestub.cpp)
+set_target_properties(visestub PROPERTIES SUFFIX ".asi")
+add_executable(visetest tests/visetest.cpp src/events.cpp src/menuapi.cpp src/hooks.cpp src/crash.cpp src/pipe.cpp src/overlay.cpp src/console.cpp src/rpfmods.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp src/visehost.cpp src/shvihost.cpp)
+target_link_libraries(visetest PRIVATE minhook psapi gamepictures)
+target_compile_options(visetest PRIVATE /EHa)
+add_dependencies(visetest visestub)
+add_library(shvistub SHARED tests/shvistub.cpp)
+set_target_properties(shvistub PROPERTIES SUFFIX ".asi")
+add_executable(shvitest tests/shvitest.cpp src/events.cpp src/menuapi.cpp src/hooks.cpp src/crash.cpp src/pipe.cpp src/overlay.cpp src/console.cpp src/rpfmods.cpp src/trace.cpp src/input.cpp src/spawn.cpp src/flow.cpp src/patterns.cpp src/vehparts.cpp src/visehost.cpp src/shvihost.cpp)
+target_link_libraries(shvitest PRIVATE minhook psapi gamepictures)
+target_compile_options(shvitest PRIVATE /EHa)
+add_dependencies(shvitest shvistub)
 
 # Spawning experiments in game (docs/SPAWNING.md): copy build/Release/SpawnLab.asi into the mods folder, then reload
 add_library(SpawnLab SHARED tests/spawnlab.cpp)
@@ -126,15 +236,28 @@ add_executable(settingstest tests/settingstest.cpp)
 target_compile_options(settingstest PRIVATE /W4)
 
 # Renders a sample draw list (rects, text, an image, notifications) to overlaytest.png
-add_executable(overlaytest tests/overlaytest.cpp)
+add_executable(overlaytest tests/overlaytest.cpp menu/luahost.cpp)
+target_include_directories(overlaytest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(overlaytest PRIVATE lua54 gamepictures)
 target_compile_options(overlaytest PRIVATE /EHa)
 
 # The overlay's changed-part logic on its own (src/overlay_dirty.h), on random draw lists: build/Release/dirtytest.exe
 add_executable(dirtytest tests/dirtytest.cpp)
 
+# Native preview lookup and both overlay backends. An optional game folder enables the full catalog check.
+# The vicerpf mod exports (src/rpfmods.cpp) against a stand-in vicerpf.exe: rpfmodtest build\Release\fakevicerpf.exe
+add_executable(fakevicerpf tests/fakevicerpf.cpp)
+add_executable(rpfmodtest tests/rpfmodtest.cpp src/rpfmods.cpp)
+target_compile_options(rpfmodtest PRIVATE /EHsc /utf-8)
+
+add_executable(picturetest tests/picturetest.cpp)
+target_link_libraries(picturetest PRIVATE gamepictures)
+target_compile_options(picturetest PRIVATE /EHa /utf-8)
+
 # Lua mods without the game (menu/luahost.cpp with a stand-in game): load, reload, a failing mod, the sandbox.
 # build/Release/luatest.exe
 add_executable(luatest tests/luatest.cpp menu/luahost.cpp)
+target_include_directories(luatest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(luatest PRIVATE lua54)
 target_compile_options(luatest PRIVATE /W4 /utf-8)
 target_compile_definitions(luatest PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -147,6 +270,18 @@ add_library(oldhostvh SHARED tests/oldhostvh.cpp)
 add_library(oldhostvh_nolog SHARED tests/oldhostvh.cpp)
 target_compile_definitions(oldhostvh_nolog PRIVATE OLDHOST_NO_LOGLINE)
 add_executable(oldhost tests/oldhost.cpp)
+# The reverse: plugins built against 0.1.0's and 0.6.0's SDK (tests/oldsdk, copied from those tags) on the ViceHook.dll
+# built here: build/Release/oldpluginhost.exe
+foreach(old 0_1_0 0_6_0)
+  add_library(oldplugin_${old} SHARED tests/oldplugin.cpp)
+  string(REPLACE "_" "." dotted ${old})
+  set_target_properties(oldplugin_${old} PROPERTIES SUFFIX ".asi")
+  target_include_directories(oldplugin_${old} PRIVATE tests/oldsdk/${dotted})
+  target_compile_definitions(oldplugin_${old} PRIVATE OLD_SDK_${old})
+  target_link_libraries(oldplugin_${old} PRIVATE ViceHook)
+endforeach()
+add_executable(oldpluginhost tests/oldpluginhost.cpp)
+add_dependencies(oldpluginhost ViceHook oldplugin_0_1_0 oldplugin_0_6_0)
 target_compile_options(oldhost PRIVATE /W4)
 
 # The installer against made-up mods folders, with these stand-ins for other projects' ViceHook.dll:
@@ -159,6 +294,18 @@ target_compile_definitions(fakehook_lean PRIVATE FAKE_VERSION=0x302 FAKE_PADSTAT
 target_compile_definitions(fakehook_newer PRIVATE FAKE_VERSION=0x7F0000)
 target_compile_definitions(fakehook_other PRIVATE FAKE_OTHER)
 target_compile_definitions(fakehook_vise PRIVATE FAKE_VERSION=0x600 FAKE_VISE)
+
+# The loader with a host that imports xinput1_4.dll, as larp.exe does, and fakehook_lean as the stand-in ViceHook.dll:
+# build/Release/loadertest.exe build/loader/Release/xinput1_4.dll build/Release/fakehook_lean.dll
+add_executable(loaderhost tests/loaderhost.cpp)
+target_link_libraries(loaderhost PRIVATE xinput)
+target_compile_options(loaderhost PRIVATE /W4)
+add_executable(loadertest tests/loadertest.cpp)
+target_compile_options(loadertest PRIVATE /W4)
+add_executable(proxyhost tests/proxyhost.cpp)
+add_library(proxynext SHARED tests/proxynext.cpp)
+add_dependencies(loadertest loaderhost ViceHookLoader fakehook_lean proxyhost proxynext
+  ViceHookLoader_version ViceHookLoader_winmm ViceHookLoader_dinput8 ViceHookLoader_dxgi)
 
 # The site's native database page, build/natives.html: made again whenever the NativeDB or the script changes.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

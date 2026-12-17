@@ -9,6 +9,20 @@
 #include <vector>
 
 void vhLog(const char* fmt, ...);
+// The last 512 log lines (each cut to 2048 bytes), numbered from 1: those after AFTER go into OUT. Returns the last number.
+uint64_t logHistory(uint64_t after, std::vector<std::pair<uint64_t, std::string>>* out);
+// visehost.cpp: VISE plugins (an .asi exporting vise_plugin_init). viseLoad is false for any other module.
+bool viseLoad(HMODULE module, const char* name);
+void viseUnload(HMODULE module);    // before the module goes: its vise_plugin_shutdown, then its callbacks
+const void* viseHostOf(HMODULE module);  // tests: the vise_host_api_v1 that module got
+// shvihost.cpp: ScriptHook VI plugins (an .asi exporting shvi_plugin_load). shviLoad is false for any other module.
+bool shviLoad(HMODULE module, const char* name);
+void shviUnload(HMODULE module);    // before the module goes: its shvi_plugin_unload, then its callbacks
+bool scriptKill(void (*main)());    // the script running MAIN ends at its next wait
+bool eventEmitFrom(const char* name, const char* json, HMODULE skip);  // eventEmit, not delivered to SKIP's subscriptions
+bool inputBlocked(uint32_t what);   // a VH_BLOCK_* is held now (ViceMenu open holds the keyboard)
+bool overlayClientSize(float* w, float* h);  // the game window's client area in pixels; false before it is found
+void overlaySizeForTest(float w, float h);  // tests: overlayClientSize answers this (0: the real window)
 
 // core.cpp
 struct NativeInfo {
@@ -30,15 +44,40 @@ const NativeInfo* nativeByName(const std::string& upper);
 const NativeInfo* nativeTable(size_t* count);
 void* nativeHandler(uint64_t id);  // the bound handler (hooks may sit in front of it), or null
 bool scriptCanWait();               // a script fiber runs on the tick thread (not an unload handler)
+bool scriptCanCall();               // natives run here: the tick thread with a script current (fiber, unload handler, asScript)
+bool onScriptThread();              // the tick thread: a script fiber, a keyboard handler, ViceHook's own tick work
 bool nativeHooked(uint64_t id);    // ViceHook's own tick hook is on this native
 uint8_t* gameBase();
 const std::wstring& vhDir();       // folder of ViceHook.dll
 void requestReload();              // plugins reload at the end of this tick
+// Runs FN(ARG) on the tick thread as MODULE's script (null: ViceHook's own), so it may call natives but not wait.
+void asScriptOf(HMODULE module, void (*fn)(void*), void* arg);
+// events.cpp: GAME: also raise the built-in game events (a frame with the player in the world).
+void eventsTick(bool game);
+void eventsDrop(HMODULE module);   // a plugin's subscriptions, when it is unloaded
+void menuDrop(HMODULE module);     // menuapi.cpp: a plugin's menu pages, when it is unloaded
+void hooksDrop(HMODULE module);    // hooks.cpp: a plugin's hooks, when it is unloaded
+bool stoodDown();                  // an anti-cheat module was seen: ViceHook does nothing more
+void pluginFault(HMODULE module, const char* what);  // a plugin's code faulted: the third time it is switched off
+void pluginFaultLater(HMODULE module);  // the same from any thread: counted at the start of the next tick
+void pluginFaultsDrain();            // counts them (the tick)
+void pluginTime(HMODULE module, double ms);  // time spent in a plugin's code this tick
+std::string pluginTimesText();       // the console's perf: each plugin's time per frame
 std::string hookKeyText(int which);  // ViceHook's VH_KEY_* key by name: "`", "Insert", "0", "none"
 extern thread_local bool t_ours;   // set while ViceHook or a plugin is the caller: the tracer skips those calls
 int cellsOf(const char* type);     // cells a parameter or return type takes
 // The game builds ViceHook knows (core.cpp kBuilds).
-struct BuildInfo { uint32_t timestamp; const char* name; bool story; };
+// A native whose id changed in a build: FROM is its id in 1.0.2.1 (natives.h, plugins), TO its id in that build.
+struct NativeRemap { uint64_t from, to; };
+struct BuildInfo {
+    uint32_t timestamp;
+    const char* name;
+    bool story;
+    const NativeRemap* remap = nullptr;  // filled when a second build exists: the matcher waits for one
+    size_t remaps = 0;
+};
+// Binds each FROM to TO's handler, for a FROM this build has no handler of its own. Returns how many it bound.
+size_t applyNativeRemap(const NativeRemap* remap, size_t count);
 const BuildInfo* knownBuild();     // this game's row, or nullptr for a build ViceHook does not know
 bool storyLayoutKnown();           // flow, cash and tasktypes know this build's script programs
 
@@ -60,6 +99,7 @@ struct PerfStat {
 // overlay.cpp
 void overlayStart();
 void overlaySnapshot();    // the next overlay frame drawn is saved as ViceOverlay.png
+void overlayPreloadStop(); // ends preloadTextures' worker and waits for it (a plugin reload); a preload starts it again
 void overlayBeginFrame();  // script thread, before scripts run
 void overlayToasts();      // script thread: adds the notifications still showing to this frame
 void overlayEndFrame();    // script thread, after: publishes the frame's draw list
@@ -71,8 +111,21 @@ bool keyDownRaw(int vk);   // never blocked
 WORD padButtonsRaw();      // XINPUT_GAMEPAD_* of every pad (XInput and the layer's SDL 3), never blocked
 uint8_t padTriggersRaw();  // bit 0 left, bit 1 right trigger pressed
 void inputEndFrame();
+LRESULT mouseHookForTest(WPARAM msg, MSLLHOOKSTRUCT* m, bool (*over)(POINT));  // selftest: the mouse hook's rules
 PerfStat inputPerfTake();  // the pad polling timed since the last call (perf_log)
 void inputKeySourceForTest(SHORT(WINAPI* fn)(int));  // tests only: stands in for the original GetAsyncKeyState
+// XINPUT_GAMEPAD_* BUTTONS held for MS on pad slot 0 (also where no pad is), for the game, SDL readers and plugins
+void padPress(WORD buttons, DWORD ms);
+WORD padPressedNow();               // the buttons padPress holds down now
+void padPressSay();                 // once a press is over: logs how often the layer read the pad meanwhile
+void padConnect();                  // slot 0 reads as a connected pad from now on (padPress does it too)
+// A key held down for MS for plugins (ViceMenu) as if typed in the game, focus or not: for test scripts (the
+// console's and the pipe's "key"). The game itself doesn't get it.
+void keyPress(int vk, DWORD ms);
+bool keyPressedNow(int vk);
+bool keyPressedPoll(int vk);        // the key poll's view: also down once more if no poll saw the press yet
+DWORD inputPadHookForTest(DWORD slot, void* xinputState, void* originalGetState);  // tests: hkPad over ORIGINAL
+void copyUtf8(char* out, int cap, const char* s);  // S into OUT (CAP bytes with the 0), cut at a whole UTF-8 character
 void saveGiveUpForTest(DWORD ms);  // tests only: how long a refused held save is retried (trace.cpp)
 
 int nativeLastFault();             // the exception code of the last nativeCall, 0 when it returned
@@ -84,6 +137,14 @@ bool consoleOpen();
 void consoleToggle();
 void consoleKey(int vk);   // a key went down while the console is open
 void consolePrint(const std::string& line);
+// Runs LINE as if typed into the console (script thread): the lines it printed, each with true for an error.
+std::vector<std::pair<std::string, bool>> consoleRunCaptured(const std::string& line);
+// A "pad" or "key" line run at once on the calling thread (any): false for any other line. TEXT the answer, OK false
+// for an error. The pipe uses it so those two answer while scripts are held (the pause menu).
+bool consolePress(const std::string& line, std::string* text, bool* ok);
+// pipe.cpp: the control pipe ([pipe] on = 1 in ViceHook.ini). pipeTick runs the lines that wait (the tick).
+void pipeStart(const std::wstring& name);
+void pipeTick();
 // Cells as the types say (a parameter letter string, or a return type); raw hex when the cells don't fit.
 std::string formatCells(const char* types, const uint64_t* cells, int count);
 std::vector<std::string> consoleTokens(const std::string& line);
@@ -121,6 +182,16 @@ struct VehPartsCode {
     uint32_t count, list, pendingAdd, pendingRemove;
 };
 bool vehPartsDecode(uint8_t* addPartHandler, uint8_t* removePartHandler, VehPartsCode* out, const char** why);
+// The natives' lock is recursive: its first 8 bytes hold the owner's game thread id in the top half, and a count says
+// how often the owner took it. A native that faults after taking it would leave it held, and the game's next native
+// would wait for it for ever. nativeLockHeld is how often this thread holds it now (0: not), nativeLockReleaseTo
+// gives it back down to HELD and returns how many times it did. Off (0) when the lock's code is not the shape known.
+uint32_t nativeLockHeld();
+int nativeLockReleaseTo(uint32_t held);
+// What the two above read, from the lock function's code (mov edi, [rax + owner]; inc dword [rsi + count]).
+bool nativeLockOffsets(const uint8_t* lockFn, uint32_t* ownerOff, uint32_t* countOff);
+// The release itself, for tests: LOCK as described, ME this thread's game id, UNLOCK the game's release function.
+int nativeLockReleaseWith(uint8_t* lock, uint32_t countOff, uint32_t me, uint32_t held, void (*unlock)(uint8_t*));
 
 // trace.cpp: each returns a line for the console
 std::string traceNatives(const std::string& pattern);  // a NAME, a NAME_PREFIX*, or 0x<id>

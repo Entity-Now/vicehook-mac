@@ -7,6 +7,7 @@
 // path as a plugin's.
 #define VICEHOOK_BUILDING
 #include <windows.h>
+#include <xinput.h>
 
 #include <algorithm>
 #include <cmath>
@@ -77,7 +78,9 @@ void record(const std::string& s) {
     fflush(g_log);
 }
 
+std::vector<std::pair<std::string, bool>>* g_capture;  // consoleRunCaptured: each line printed, and whether an error
 void print(const std::string& s, uint32_t rgba = kText) {
+    if (g_capture) g_capture->push_back({s, rgba == kErr});
     record(s);  // the screen and ViceConsole.log say the same
     g_lines.push_back({s, rgba});
     if (g_lines.size() > 400) g_lines.erase(g_lines.begin(), g_lines.begin() + 100);
@@ -240,8 +243,20 @@ void paste() {
 
 }  // namespace
 
+void copyUtf8(char* out, int cap, const char* s) {
+    if (!out || cap <= 0) return;
+    size_t n = strlen(s);
+    if (n >= static_cast<size_t>(cap)) {
+        n = static_cast<size_t>(cap) - 1;
+        while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;  // s[n] continues a cut character
+    }
+    memcpy(out, s, n);
+    out[n] = 0;
+}
+
 VH_API int keyToText(DWORD vk, char* out, int cap) {
     if (out && cap > 0) *out = 0;
+    if (vk > 255) return 0;  // not a virtual-key code
     BYTE state[256] = {};
     for (int k : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU})
         if (keyDownRaw(k)) state[k] = 0x80;
@@ -253,7 +268,7 @@ VH_API int keyToText(DWORD vk, char* out, int cap) {
     int m = WideCharToMultiByte(CP_UTF8, 0, w, n, b, sizeof(b) - 1, nullptr, nullptr);
     if (m <= 0 || static_cast<unsigned char>(b[0]) < 0x20) return 0;
     b[m] = 0;
-    if (out && cap > 0) snprintf(out, static_cast<size_t>(cap), "%s", b);
+    copyUtf8(out, cap, b);
     return m;
 }
 
@@ -490,6 +505,50 @@ void spawn(const std::vector<std::string>& t) {
     print("$" + std::to_string(g_results.size()) + " = " + formatCells("e", cells, 2), kOk);
 }
 
+// rpfmod info | list | install PATH | uninstall NAME | job N: the vicerpf mod exports (src/rpfmods.cpp).
+void printLines(const std::string& s, uint32_t rgba, size_t last) {
+    std::vector<std::string> lines;
+    for (size_t a = 0, b; a < s.size(); a = b + 1) {
+        b = s.find('\n', a);
+        if (b == std::string::npos) b = s.size();
+        if (b > a) lines.push_back(s.substr(a, b - a));
+    }
+    for (size_t i = lines.size() > last ? lines.size() - last : 0; i < lines.size(); ++i) print(lines[i], rgba);
+}
+
+void rpfmodCommand(const std::vector<std::string>& t) {
+    const std::string sub = t.size() > 1 ? upper(t[1]) : "INFO";
+    auto started = [](int job) {
+        print("vicerpf job " + std::to_string(job) + " started: rpfmod job " + std::to_string(job) + " shows how it goes", kOk);
+    };
+    if (sub == "INFO") {
+        char buf[4096];
+        rpfModInfo(buf, sizeof(buf));
+        return printLines(buf, kOk, 10);
+    }
+    if (sub == "LIST") return started(rpfModList());
+    if (sub == "INSTALL" || sub == "UNINSTALL") {
+        if (t.size() < 3) return print(sub == "INSTALL" ? "install what? (a mod folder or zip)" : "uninstall which mod? (its name)", kErr);
+        std::string arg = t[2];
+        for (size_t i = 3; i < t.size(); ++i) arg += " " + t[i];  // a path with spaces, unquoted
+        return started(sub == "INSTALL" ? rpfModInstall(arg.c_str()) : rpfModUninstall(arg.c_str()));
+    }
+    if (sub == "JOB" && t.size() > 2) {
+        const int job = atoi(t[2].c_str());
+        const int state = rpfModJobState(job);
+        const char* names[] = {"unknown", "failed", "queued", "running", "done: the game uses it from the next start"};
+        if (state < VH_RPFMOD_UNKNOWN || state > VH_RPFMOD_DONE) return print("job " + t[2] + ": state " + std::to_string(state), kErr);
+        print("job " + t[2] + ": " + names[state + 2], state == VH_RPFMOD_FAILED || state == VH_RPFMOD_UNKNOWN ? kErr : kOk);
+        const int n = rpfModJobOutput(job, nullptr, 0);
+        if (n <= 0) return;
+        std::string out(static_cast<size_t>(n) + 1, '\0');
+        rpfModJobOutput(job, out.data(), n + 1);
+        out.resize(strlen(out.c_str()));
+        return printLines(out, kText, 20);
+    }
+    print("rpfmod info | list | install PATH | uninstall NAME | job N", kErr);
+}
+
 void help() {
     const std::string reload = "reload                reload the plugins (reload key: " + hookKeyText(VH_KEY_RELOAD) + ")";
     for (const char* s : {
@@ -503,6 +562,9 @@ void help() {
              "tasktypes [token]     this script program's task type ranges, or the record a token selects",
              "spawn object|vehicle|ped KEY  create one 3 m in front of you (KEY: a 64-bit model key or $n)",
              "find TEXT             natives whose name contains TEXT",
+             "rpfmod info | list | install PATH | uninstall NAME | job N   vicerpf mods: each starts a job (job N:",
+             "   its state and vicerpf's last lines); what a job builds is used from the next start",
+             "perf                  each plugin's time per frame (one over 5 ms is named in ViceHook.log)",
              "info NAME             a native's parameters, id, address and confidence",
              "trace NAME|PREFIX*|0xID   log the game's own calls to it into ViceTrace.log",
              "flow [active [N] | finished [N] | node NODE | guid NODE | post NODE PORT [KIND]]   story flow runner:",
@@ -518,6 +580,11 @@ void help() {
              "trace find V1 V2 ...  log every game call that passes or gets back one of these u32 values",
              reload.c_str(),
              "overlayshot           save the overlay's next frame (menus, notifications) as ViceOverlay.png",
+             "pad BUTTON... [ms]    press pad buttons for ms (150) on pad slot 0, for test scripts (A B X Y START BACK",
+             "   LB RB UP DOWN LEFT RIGHT): the game and plugins see them, a pad plugged in or not; after the first, or",
+             "   pad CONNECT, slot 0 stays a connected pad, so the layer keeps polling it",
+             "key NAME... [ms]      press keys for ms (150) as plugins get them, focus or not, for test scripts (F1-F24",
+             "   ENTER ESC BACK UP DOWN LEFT RIGHT TAB SPACE DELETE, a letter or digit); the game doesn't get them",
              "# text                a note in ViceConsole.log      clear: empty this screen",
          })
         print(s, kDim);
@@ -557,6 +624,62 @@ void callNative(uint64_t id, const char* name, const char* params, const char* r
     }
 }
 
+// pad and key: input state only, so the pipe runs them on its own thread too (they answer while the game holds its
+// scripts, as under the pause menu). T: the line's words; *OK false for an error. The answer is one line.
+std::string pressCommand(const std::vector<std::string>& t, bool* ok) {
+    *ok = false;
+    uint64_t ms = 150;
+    if (upper(t[0]) == "PAD") {  // a pad button pressed where no keys file reaches (larp)
+        static const struct { const char* name; WORD bit; } kButtons[] = {
+            {"A", XINPUT_GAMEPAD_A}, {"B", XINPUT_GAMEPAD_B}, {"X", XINPUT_GAMEPAD_X}, {"Y", XINPUT_GAMEPAD_Y},
+            {"START", XINPUT_GAMEPAD_START}, {"BACK", XINPUT_GAMEPAD_BACK}, {"LB", XINPUT_GAMEPAD_LEFT_SHOULDER},
+            {"RB", XINPUT_GAMEPAD_RIGHT_SHOULDER}, {"UP", XINPUT_GAMEPAD_DPAD_UP}, {"DOWN", XINPUT_GAMEPAD_DPAD_DOWN},
+            {"LEFT", XINPUT_GAMEPAD_DPAD_LEFT}, {"RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT}};
+        WORD bits = 0;
+        if (t.size() == 2 && upper(t[1]) == "CONNECT") {  // a pad present before the first press: the layer polls it
+            padConnect();
+            *ok = true;
+            return "pad: slot 0 reads as a connected pad from now on";
+        }
+        for (size_t i = 1; i < t.size(); i++) {
+            const std::string w = upper(t[i]);
+            bool known = false;
+            for (const auto& b : kButtons)
+                if (w == b.name) bits |= b.bit, known = true;
+            if (!known && !(parseInt(t[i], ms) && ms > 0 && ms <= 5000))
+                return "pad A|B|X|Y|START|BACK|LB|RB|UP|DOWN|LEFT|RIGHT ... [ms, 1 to 5000]: what is " + t[i] + "?";
+        }
+        if (!bits) return "pad: which button? (A, B, X, Y, START, BACK, LB, RB, UP, DOWN, LEFT, RIGHT)";
+        padPress(bits, static_cast<DWORD>(ms));
+        *ok = true;
+        return "pad: pressed for " + std::to_string(ms) + " ms";
+    }
+    // key: keys as plugins get them, focus or not (the game doesn't)
+    static const struct { const char* name; int vk; } kKeys[] = {
+        {"ENTER", VK_RETURN}, {"ESC", VK_ESCAPE}, {"BACK", VK_BACK}, {"UP", VK_UP}, {"DOWN", VK_DOWN},
+        {"LEFT", VK_LEFT}, {"RIGHT", VK_RIGHT}, {"TAB", VK_TAB}, {"SPACE", VK_SPACE}, {"DELETE", VK_DELETE}};
+    std::vector<int> vks;
+    for (size_t i = 1; i < t.size(); i++) {
+        const std::string w = upper(t[i]);
+        int vk = 0;
+        for (const auto& k : kKeys)
+            if (w == k.name) vk = k.vk;
+        if (!vk && w.size() >= 2 && w[0] == 'F' && w.find_first_not_of("0123456789", 1) == std::string::npos) {
+            const int n = atoi(w.c_str() + 1);
+            if (n >= 1 && n <= 24) vk = VK_F1 + n - 1;
+        }
+        if (!vk && w.size() == 1 && isalnum(static_cast<unsigned char>(w[0]))) vk = w[0];
+        if (vk) vks.push_back(vk);
+        else if (!(parseInt(t[i], ms) && ms > 0 && ms <= 5000))
+            return "key NAME... [ms, 1 to 5000]: F1-F24, ENTER, ESC, BACK, UP, DOWN, LEFT, RIGHT, TAB, SPACE, DELETE, a "
+                   "letter or digit. What is " + t[i] + "?";
+    }
+    if (vks.empty()) return "key: which key?";
+    for (int vk : vks) keyPress(vk, static_cast<DWORD>(ms));
+    *ok = true;
+    return "key: pressed for " + std::to_string(ms) + " ms";
+}
+
 void run(const std::string& line) {
     print("> " + line, kDim);
     if (line[0] == '#') return print("noted in ViceConsole.log", kDim);
@@ -565,8 +688,23 @@ void run(const std::string& line) {
     std::string cmd = upper(t[0]);
     if (cmd == "HELP" || cmd == "?") return help();
     if (cmd == "CLEAR") return g_lines.clear();
+    if (cmd == "PERF") {
+        const std::string s = pluginTimesText();
+        for (size_t a = 0, b; a < s.size(); a = b + 1) {
+            b = s.find('\n', a);
+            if (b == std::string::npos) b = s.size();
+            print(s.substr(a, b - a), kOk);
+        }
+        return;
+    }
     if (cmd == "RELOAD") { requestReload(); return print("reloading the plugins", kOk); }
+    if (cmd == "RPFMOD") return rpfmodCommand(t);
     if (cmd == "OVERLAYSHOT") { overlaySnapshot(); return print("the next overlay frame goes to ViceOverlay.png", kOk); }
+    if (cmd == "PAD" || cmd == "KEY") {
+        bool ok = false;
+        const std::string r = pressCommand(t, &ok);
+        return print(r, ok ? kOk : kErr);
+    }
     if (cmd == "UNTRACE") return print(traceStop(), kOk);
     if (cmd == "TRACE") {
         if (t.size() == 1) return print(traceStatus(), kOk);
@@ -764,6 +902,22 @@ void consoleToggle() {
     g_open = !g_open;
     g_repeatVk = 0;
 }
+bool consolePress(const std::string& line, std::string* text, bool* ok) {
+    const std::vector<std::string> t = consoleTokens(line);
+    if (t.empty() || (upper(t[0]) != "PAD" && upper(t[0]) != "KEY")) return false;
+    *text = pressCommand(t, ok);
+    return true;
+}
+
+std::vector<std::pair<std::string, bool>> consoleRunCaptured(const std::string& line) {
+    std::vector<std::pair<std::string, bool>> out;
+    g_capture = &out;
+    run(line);
+    g_capture = nullptr;
+    if (!out.empty() && out.front().first == "> " + line) out.erase(out.begin());  // the echo of the line itself
+    return out;
+}
+
 void consolePrint(const std::string& line) {
     print(line, kOk);
 }

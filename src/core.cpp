@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -20,6 +21,7 @@
 
 #include "MinHook.h"
 #include "core.h"
+#include "crash.h"
 #include "../sdk/inc/main.h"
 
 // The build's identity, from CMakeLists.txt: the commit CMake configured at, and VH_RELEASE when tools/release.ps1
@@ -31,9 +33,16 @@
 #define VH_RELEASE 0
 #endif
 
+void keyTime(KeyboardHandler h, double ms);  // below: per-plugin time
+std::string crashExtra();
+struct LastNative { uint64_t id; HMODULE module; };
+LastNative g_lastNatives[16];  // the crash report: the last natives plugins called
+std::atomic<unsigned> g_lastNativeAt{0};
+void pluginTimesTick();
+
 namespace {
 
-constexpr uint32_t kHookVersion = 0x000A01;  // 0.10.1
+constexpr uint32_t kHookVersion = 0x000D00;  // 0.13.0
 // The game builds ViceHook knows, by PE timestamp. story: the script programs' layout that flow, cash and tasktypes
 // read is known for that build. A new build (an Xbox update or a PC release) gets a row here: docs/NEW-BUILD.md.
 const BuildInfo kBuilds[] = {
@@ -100,6 +109,14 @@ const NativeInfo* nativeTable(size_t* count) {
     *count = sizeof(kTable) / sizeof(kTable[0]);
     return kTable;
 }
+size_t applyNativeRemap(const NativeRemap* remap, size_t count) {
+    size_t bound = 0;
+    for (size_t i = 0; i < count; i++) {
+        auto to = g_natives.find(remap[i].to);
+        if (to != g_natives.end() && !g_natives.count(remap[i].from)) g_natives[remap[i].from] = to->second, bound++;
+    }
+    return bound;
+}
 void* nativeHandler(uint64_t id) {
     auto it = g_natives.find(id);
     return it == g_natives.end() ? nullptr : it->second;
@@ -112,18 +129,36 @@ int cellsOf(const char* type) {
     return *type == 'e' || *type == 'v' ? 2 : 1;
 }
 
+std::deque<std::pair<uint64_t, std::string>> g_logHistory;  // under g_logLock
+uint64_t g_logSeq;
+
 void vhLog(const char* fmt, ...) {
     std::lock_guard<std::mutex> lock(g_logLock);
-    if (!g_log) return;
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    char line[2048];
+    va_list copy;
+    va_copy(copy, ap);
+    vsnprintf(line, sizeof(line), fmt, copy);
+    va_end(copy);
+    g_logHistory.emplace_back(++g_logSeq, line);
+    if (g_logHistory.size() > 512) g_logHistory.pop_front();
+    if (g_log) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        vfprintf(g_log, fmt, ap);
+        fputc('\n', g_log);
+        fflush(g_log);
+    }
     va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
+}
+
+uint64_t logHistory(uint64_t after, std::vector<std::pair<uint64_t, std::string>>* out) {
+    std::lock_guard<std::mutex> lock(g_logLock);
+    for (auto& l : g_logHistory)
+        if (l.first > after) out->push_back(l);
+    return g_logSeq;
 }
 
 // A path for the log, in UTF-8: %ls converts by the C locale, which stops the line at the first non-ASCII character.
@@ -334,13 +369,19 @@ __asm__(
     "    ret\n"
 );
 
-void scriptEntry() {
-    Script* s = g_current;
+bool runScriptMain(Script* s) {  // no C++ objects here (__try)
     __try {
         s->main();
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         vhLog("script of module %p faulted (0x%08X) and was stopped", s->module, GetExceptionCode());
+        return false;
     }
+}
+
+void scriptEntry() {
+    Script* s = g_current;
+    if (!runScriptMain(s)) pluginFault(s->module, "its script");
     s->dead = true;
     for (;;) vhSwapCtx(&s->sp, g_tickSp);
 }
@@ -397,7 +438,7 @@ std::string keyText(int vk) {
     snprintf(b, sizeof(b), "0x%02X", vk);
     return b;
 }
-// "Insert", "F12", "none" (or off, or 0, as in Kerosene's ViceHook build, which reads the same file), "0x2D"; -1 if it
+// "Insert", "F12", "none" (or off, or 0), "0x2D"; -1 if it
 // isn't a key. The 0 key is written as 0x30 (keyIniText), which both builds read as that key.
 int keyFromText(std::string t) {
     while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r')) t.pop_back();
@@ -484,6 +525,15 @@ bool gameHasFocus() {
     return fg && pid == GetCurrentProcessId();
 }
 
+bool callKeyHandler(KeyboardHandler h, int vk, BYTE scan, bool alt, bool down) {  // no C++ objects here (__try)
+    __try {
+        h(vk, 1, scan, FALSE, alt, down ? FALSE : TRUE, down ? FALSE : TRUE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void pollKeyboard() {
     std::vector<KeyboardHandler> hs;
     {
@@ -495,7 +545,8 @@ void pollKeyboard() {
     // Pads also while another program is in front but the game is in plain view (Discord on another monitor): a pad
     // isn't typed into that program. Keyboard keys only with the game in front.
     const bool padOk = focus || overlayGameInView();
-    WORD pad = padOk ? padButtonsRaw() : 0;
+    WORD pad = (padOk ? padButtonsRaw() : 0) | padPressedNow();  // a test script's press counts without focus too
+    padPressSay();
     uint8_t triggers = padOk ? padTriggersRaw() : 0;
     for (int vk = 1; vk < 255; vk++) {
         bool down;
@@ -505,7 +556,7 @@ void pollKeyboard() {
             if (vk == VK_GAMEPAD_LEFT_TRIGGER) down = (triggers & 1) != 0;
             if (vk == VK_GAMEPAD_RIGHT_TRIGGER) down = (triggers & 2) != 0;
         } else {
-            down = focus && keyDownRaw(vk);
+            down = (focus && keyDownRaw(vk)) || keyPressedPoll(vk);
         }
         if (down == (g_keyWas[vk] != 0)) continue;
         g_keyWas[vk] = down;
@@ -518,12 +569,37 @@ void pollKeyboard() {
             continue;
         }
         BYTE scan = static_cast<BYTE>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-        for (auto h : hs) h(vk, 1, scan, FALSE, alt, down ? FALSE : TRUE, down ? FALSE : TRUE);
+        for (auto h : hs)
+            if (const double t0 = perfMs(); !callKeyHandler(h, vk, scan, alt, down) || (keyTime(h, perfMs() - t0), false)) {  // dropped, and counted against its plugin
+                {
+                    std::lock_guard<std::mutex> lock(g_kbLock);
+                    g_keyboard.erase(std::remove(g_keyboard.begin(), g_keyboard.end(), h), g_keyboard.end());
+                }
+                HMODULE m = nullptr;
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(h), &m);
+                vhLog("keyboard handler %p (module %p) faulted: unregistered", reinterpret_cast<void*>(h), m);
+                pluginFault(m, "its keyboard handler");
+            }
     }
 }
 
 // Only while no script fiber runs: a dead script's fiber is deleted where it
 // waits (its stack objects are not destroyed, as in Script Hook V).
+}  // namespace
+bool scriptKill(void (*main)()) {
+    std::lock_guard<std::mutex> lock(g_scriptsLock);
+    bool found = false;
+    for (auto s : g_scripts)
+        if (s->main == main) s->dead = true, found = true;
+    g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](Script* s) {
+        if (s->main != main) return false;
+        delete s;
+        return found = true;
+    }), g_pending.end());
+    return found;
+}
+namespace {
 void purgeDead() {
     std::lock_guard<std::mutex> lock(g_scriptsLock);
     for (auto it = g_scripts.begin(); it != g_scripts.end();) {
@@ -548,7 +624,9 @@ void runScripts() {
         if (s->dead || now < s->wakeAt) continue;
         if (!s->sp && !initScriptStack(s)) { s->dead = true; continue; }
         g_current = s;
+        const double t0 = perfMs();
         vhSwapCtx(&g_tickSp, s->sp);
+        pluginTime(s->module, perfMs() - t0);
         g_current = nullptr;
     }
     purgeDead();
@@ -725,6 +803,7 @@ void onTick() {
             return;
         }
         warnOtherHooks();
+        if (static bool told; crashReportReclaim() && !std::exchange(told, true)) vhLog("crash report: another exception filter (the game's) took its place; back in front, that one runs after it");
     }
     int64_t frame = callInt(g_frameCount);
     if (frame == g_lastFrame) return;
@@ -737,6 +816,9 @@ void onTick() {
     const double t0 = perf ? perfMs() : 0;
     overlayBeginFrame();
     pollKeyboard();
+    pipeTick();
+    pluginFaultsDrain();
+    eventsTick(true);
     const double t1 = perf ? perfMs() : 0;
     runScripts();
     if (g_reload.exchange(false)) reloadPlugins();
@@ -747,6 +829,7 @@ void onTick() {
     overlayToasts();
     inputEndFrame();
     overlayEndFrame();
+    pluginTimesTick();
     if (perf) {
         tickPerf(t0, t1, t2, perfMs());
     } else if (g_tickPerf.since != 0) {  // switched off: start afresh next time
@@ -786,6 +869,12 @@ void hkPlayerPedId(NativeContext* ctx) {
 struct Plugin {
     HMODULE module;
     uintptr_t lo, hi;
+    size_t entry = 0;  // its line in g_pluginList
+    int faults = 0;    // pluginFault: three and it is switched off
+    bool off = false;
+    double frameMs = 0, avgMs = 0, maxMs = 0;  // its time this tick; per tick, an average over about a second, the most
+    ULONGLONG maxAt = 0;
+    bool slowSaid = false;
 };
 std::vector<Plugin> g_plugins;
 // What getPluginCount / getPluginInfo report, kept apart from g_plugins so a plugin's own thread can read it while
@@ -793,6 +882,7 @@ std::vector<Plugin> g_plugins;
 struct PluginEntry {
     std::wstring file;
     DWORD error;
+    float avgMs = -1, maxMs = -1;  // getPluginTime: -1 for one that isn't loaded
 };
 std::vector<PluginEntry> g_pluginList;
 std::mutex g_pluginListLock;
@@ -990,13 +1080,17 @@ size_t loadPlugins() {
         MODULEINFO mi{};
         GetModuleInformation(GetCurrentProcess(), m, &mi, sizeof(mi));
         auto lo = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
-        g_plugins.push_back({m, lo, lo + mi.SizeOfImage});
+        g_plugins.push_back({m, lo, lo + mi.SizeOfImage, list.size()});
         list.push_back({fd.cFileName, 0});
-        // Same name and point as Leonida Undead's ViceHook build: a plugin written for that build gets the same call.
         FARPROC onLoad = GetProcAddress(m, "ViceHookOnLoad");
         vhLog("plugin %s loaded%s", name, onLoad ? ", calling its ViceHookOnLoad" : "");
         DWORD fault = onLoad ? callOnLoad(onLoad) : 0;
         if (fault) vhLog("plugin %s: its ViceHookOnLoad faulted (0x%08lX)", name, fault);
+        // One host per plugin: VISE's (vise_plugin_init) first, else ScriptHook VI's (shvi_plugin_load). A plugin that
+        // exports both (Modmee) would otherwise run twice.
+        if (!viseLoad(m, name)) shviLoad(m, name);
+        else if (GetProcAddress(m, "shvi_plugin_load"))
+            vhLog("plugin %s has ScriptHook VI's entry too: started once, on the VISE host", name);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return g_plugins.size();
@@ -1029,6 +1123,20 @@ void asScript(void (*fn)()) {
     g_current = nullptr;
 }
 
+}  // namespace
+
+void asScriptOf(HMODULE module, void (*fn)(void*), void* arg) {
+    Script standIn{module ? module : g_self, nullptr};
+    Script* was = g_current;
+    g_current = &standIn;
+    const double t0 = perfMs();
+    fn(arg);
+    if (module) pluginTime(module, perfMs() - t0);
+    g_current = was;
+}
+
+namespace {
+
 void runUnloadHandlers(HMODULE module) {
     auto take = [&] {
         std::lock_guard<std::mutex> lock(g_unloadLock);
@@ -1051,6 +1159,7 @@ void runUnloadHandlers(HMODULE module) {
 void reloadPlugins() {
     size_t before = g_plugins.size();
     for (auto& p : g_plugins) runUnloadHandlers(p.module);
+    for (auto& p : g_plugins) viseUnload(p.module), shviUnload(p.module);
     for (auto& p : g_plugins) {
         {
             std::lock_guard<std::mutex> lock(g_scriptsLock);
@@ -1067,6 +1176,8 @@ void reloadPlugins() {
             return a >= p.lo && a < p.hi;
         }), g_keyboard.end());
     }
+    for (auto& p : g_plugins) eventsDrop(p.module), menuDrop(p.module), hooksDrop(p.module);
+    overlayPreloadStop();  // its queue holds the old plugins' textures (one drawn later is decoded then)
     watchersDrop();
     phoneAppsDrop();
     asScript(mapMarkersDrop);
@@ -1144,8 +1255,10 @@ DWORD WINAPI start(void*) {
         tellRunningCopy();
         return 0;
     }
+    crashReportStart(g_dir + L"\\ViceHook-crash.txt", crashExtra);
     loadHookKeys();
     loadDebug();
+    if (GetPrivateProfileIntW(L"pipe", L"on", 0, hookIniPath().c_str())) pipeStart(L"\\\\.\\pipe\\ViceHook");
     size_t natives = 0;
     for (int i = 0;; i++) {
         if ((g_base = findGameImage())) {
@@ -1170,10 +1283,17 @@ DWORD WINAPI start(void*) {
         return 0;
     }
     g_build = ntOf(g_base)->FileHeader.TimeDateStamp;
+    // The unknown-build drill (docs/NEW-BUILD.md): ViceHook.ini [debug] pretend_build=<stamp> takes the game for that
+    // build, so every feature tied to a build's layout must switch itself off and say why
+    if (const UINT pretend = GetPrivateProfileIntW(L"debug", L"pretend_build", 0, hookIniPath().c_str())) {
+        vhLog("debug: the game is taken for build %u, not %u (ViceHook.ini [debug] pretend_build)", pretend, g_build);
+        g_build = pretend;
+    }
     const BuildInfo* known = knownBuild();
     vhLog("game image at %p (%ls, found by %s), build %u (%s)", g_base, g_imageName, g_imageRule, g_build,
           known ? known->name : "UNKNOWN build: natives bind by id, may still work");
     vhLog("natives bound: %zu", natives);
+    if (known && known->remaps) vhLog("natives bound by their 1.0.2.1 id: %zu of %zu", applyNativeRemap(known->remap, known->remaps), known->remaps);
     patternsResolve(g_base);
     indexTable();
 
@@ -1214,6 +1334,8 @@ DWORD WINAPI start(void*) {
 }  // namespace
 
 bool scriptCanWait() { return GetCurrentThreadId() == g_tickThread && g_current && g_current->sp; }
+bool scriptCanCall() { return GetCurrentThreadId() == g_tickThread && g_current; }
+bool onScriptThread() { return GetCurrentThreadId() == g_tickThread; }
 
 // ---------------------------------------------------------------------------
 // Exports
@@ -1222,10 +1344,15 @@ void requestReload() { g_reload = true; }
 bool nativeHooked(uint64_t id) { return id == kPlayerPedId; }
 
 VH_API void scriptRegister(HMODULE module, void (*main)()) {
+    if (!main) return;  // its fiber would run address 0
     std::lock_guard<std::mutex> lock(g_scriptsLock);
     g_pending.push_back(new Script{module, main});
     vhLog("script registered by module %p", module);
 }
+
+// Script Hook V's name for a module's second (third, ...) script: scriptRegister already gives each its own fiber, and
+// scriptUnregister ends them all.
+VH_API void scriptRegisterAdditionalThread(HMODULE module, void (*main)()) { scriptRegister(module, main); }
 
 VH_API void scriptUnregister(HMODULE module) {
     std::lock_guard<std::mutex> lock(g_scriptsLock);
@@ -1268,11 +1395,22 @@ void warnOnce(uint64_t id, const char* what) {
     vhLog("native 0x%016llX: %s", static_cast<unsigned long long>(id), what);
 }
 
+// Where the last handler fault was: the instruction, and for an access violation the address read (0) or written (1)
+uintptr_t g_faultAt, g_faultData;
+int g_faultWrite = -1;
+int faultFilter(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    g_faultAt = reinterpret_cast<uintptr_t>(r->ExceptionAddress);
+    const bool av = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2;
+    g_faultWrite = av ? static_cast<int>(r->ExceptionInformation[0]) : -1;
+    g_faultData = av ? static_cast<uintptr_t>(r->ExceptionInformation[1]) : 0;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 int callHandler(void* handler, NativeContext* ctx) {
     __try {
         reinterpret_cast<Handler>(handler)(ctx);
         return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultFilter(GetExceptionInformation())) {
         return static_cast<int>(GetExceptionCode());
     }
 }
@@ -1309,13 +1447,29 @@ uint64_t* callNative(bool counted) {
         warnOnce(g_id, "not in this game build");
         return g_ret;
     }
+    if (g_current->module != g_self) {  // for the crash report: the last natives plugins called, and by which
+        const unsigned at = g_lastNativeAt.fetch_add(1) % 16;
+        g_lastNatives[at] = {g_id, g_current->module};
+    }
     int& run = g_faultRun[g_id];
     if (counted && run >= kFaultCutoff) return g_ret;
     NativeContext ctx{g_args, g_ret, g_argc, 4};
+    const uint32_t held = nativeLockHeld();
     int code = callHandler(it->second, &ctx);
     if (code) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "faulted (0x%08X)", static_cast<unsigned>(code));
+        // A handler that faulted after taking the natives' lock left it held: the game's next native would hang
+        if (const int n = nativeLockReleaseTo(held))
+            vhLog("native 0x%016llX: faulted holding the natives' lock: given back (%d)", static_cast<unsigned long long>(g_id), n);
+        char msg[200], at[64];
+        const uintptr_t base = reinterpret_cast<uintptr_t>(g_base);
+        if (base && g_faultAt >= base && g_faultAt - base < 0x10000000) snprintf(at, sizeof(at), "game+0x%llX", static_cast<unsigned long long>(g_faultAt - base));
+        else snprintf(at, sizeof(at), "%p", reinterpret_cast<void*>(g_faultAt));
+        // shortcut: an address 0x10000000 or more past the image's start is shown as it is, not as game+
+        char data[48] = "";
+        if (g_faultWrite >= 0)
+            snprintf(data, sizeof(data), ", %s 0x%llX", g_faultWrite == 1 ? "writing" : g_faultWrite == 8 ? "running" : "reading",
+                     static_cast<unsigned long long>(g_faultData));
+        snprintf(msg, sizeof(msg), "faulted (0x%08X) at %s%s", static_cast<unsigned>(code), at, data);
         warnOnce(g_id, msg);
         memset(g_ret, 0, sizeof(g_ret));
         g_lastFault = code;
@@ -1346,7 +1500,7 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler) {
 VH_API int getHookKey(int which) { return which >= 0 && which < VH_KEY_COUNT ? g_hookKeys[which].load() : -1; }
 
 VH_API BOOL setHookKey(int which, int vk) {
-    if (which < 0 || which >= VH_KEY_COUNT || !hookKeyUsable(vk)) return FALSE;
+    if (!onScriptThread() || which < 0 || which >= VH_KEY_COUNT || !hookKeyUsable(vk)) return FALSE;
     if (vk && g_hookKeys[1 - which] == vk) return FALSE;  // the console and the reload can't share a key
     const int was = g_hookKeys[which].exchange(vk);
     if (vk) g_keyWas[vk] = 1;  // the press that picked it (if it's still down) isn't one for the new job
@@ -1387,6 +1541,171 @@ VH_API void setPerfLog(BOOL on) {
              : "perf: off (a plugin asked)");
 }
 VH_API void* getGameBase() { return g_base; }
+
+// A plugin's code faulted (WHAT: where) and was stopped there. On the third fault since it loaded the plugin is
+// switched off: its scripts end, and its key handlers, event subscriptions, menu pages and hooks go. The DLL stays
+// loaded until the next reload. getPluginInfo then reports VH_PLUGIN_SWITCHED_OFF for it.
+std::mutex g_laterLock;
+std::vector<HMODULE> g_faultedLater;  // watchers' faults, from the game's worker threads
+void pluginFaultLater(HMODULE module) {
+    std::lock_guard<std::mutex> lock(g_laterLock);
+    if (g_faultedLater.size() < 64) g_faultedLater.push_back(module);
+}
+void pluginFaultsDrain() {
+    std::vector<HMODULE> m;
+    {
+        std::lock_guard<std::mutex> lock(g_laterLock);
+        m.swap(g_faultedLater);
+    }
+    for (HMODULE h : m) pluginFault(h, "a native watcher");
+}
+
+void pluginTime(HMODULE module, double ms) {
+    for (auto& p : g_plugins)
+        if (p.module == module) return void(p.frameMs += ms);
+}
+void keyTime(KeyboardHandler h, double ms) {
+    auto a = reinterpret_cast<uintptr_t>(h);
+    for (auto& p : g_plugins)
+        if (a >= p.lo && a < p.hi) return void(p.frameMs += ms);
+}
+
+// The end of a tick: each plugin's time in it goes into its average; one over 5 ms a tick is named once.
+void pluginTimesTick() {
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_pluginListLock);
+    for (auto& p : g_plugins) {
+        p.avgMs += (p.frameMs - p.avgMs) / 30;
+        if (p.frameMs >= p.maxMs || now - p.maxAt > 2000) p.maxMs = p.frameMs, p.maxAt = now;
+        p.frameMs = 0;
+        if (p.entry >= g_pluginList.size()) continue;
+        g_pluginList[p.entry].avgMs = static_cast<float>(p.avgMs), g_pluginList[p.entry].maxMs = static_cast<float>(p.maxMs);
+        if (!p.slowSaid && p.avgMs > 5.0) {
+            p.slowSaid = true;
+            vhLog("plugin %ls takes %.1f ms a frame (over 5 ms): the game may stutter (console: perf)",
+                  g_pluginList[p.entry].file.c_str(), p.avgMs);
+        }
+    }
+}
+
+// The crash report's own lines. It runs as the game dies: no waiting on a lock another thread may hold.
+std::string crashExtra() {
+    std::string s = "ViceHook: " + std::to_string(kHookVersion >> 16) + "." + std::to_string((kHookVersion >> 8) & 0xFF) +
+                    "." + std::to_string(kHookVersion & 0xFF) + "; game build " + std::to_string(g_build) + "\nPlugins loaded:";
+    if (g_pluginListLock.try_lock()) {
+        for (auto& e : g_pluginList)
+            if (e.error == 0 || e.error == VH_PLUGIN_SWITCHED_OFF)
+                s += " " + utf8(e.file) + (e.error ? " (switched off)" : "");
+        g_pluginListLock.unlock();
+    } else {
+        s += " (the list was busy)";
+    }
+    s += "\nThe last natives plugins called, newest last:\n";
+    const unsigned end = g_lastNativeAt.load();
+    for (unsigned i = end > 16 ? end - 16 : 0; i < end; i++) {
+        const LastNative& n = g_lastNatives[i % 16];
+        const NativeInfo* info = nativeInfo(n.id);
+        wchar_t mod[MAX_PATH] = L"?";
+        GetModuleFileNameW(n.module, mod, MAX_PATH);
+        const wchar_t* base = wcsrchr(mod, L'\\') ? wcsrchr(mod, L'\\') + 1 : mod;
+        char line[256];
+        snprintf(line, sizeof(line), "  %016llX %s, from %s\n", static_cast<unsigned long long>(n.id),
+                 info && info->name ? info->name : "", utf8(base).c_str());
+        s += line;
+    }
+    return s;
+}
+
+std::string pluginTimesText() {  // the console's perf
+    std::lock_guard<std::mutex> lock(g_pluginListLock);
+    std::string s;
+    for (auto& e : g_pluginList) {
+        if (e.avgMs < 0) continue;
+        char b[160];
+        snprintf(b, sizeof(b), "%s%s %.2f ms a frame (most %.2f)", s.empty() ? "" : "\n", utf8(e.file).c_str(), e.avgMs, e.maxMs);
+        s += b;
+    }
+    return s.empty() ? "no plugins loaded" : s;
+}
+
+void pluginFault(HMODULE module, const char* what) {
+    for (auto& p : g_plugins) {
+        if (p.module != module || p.off) continue;
+        if (++p.faults < 3) {
+            vhLog("plugin %p: %s faulted (%d of 3 before it is switched off)", module, what, p.faults);
+            return;
+        }
+        p.off = true;
+        {
+            std::lock_guard<std::mutex> lock(g_scriptsLock);
+            for (auto s : g_scripts) if (s->module == module) s->dead = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_kbLock);
+            g_keyboard.erase(std::remove_if(g_keyboard.begin(), g_keyboard.end(), [&](KeyboardHandler k) {
+                auto a = reinterpret_cast<uintptr_t>(k);
+                return a >= p.lo && a < p.hi;
+            }), g_keyboard.end());
+        }
+        eventsDrop(module), menuDrop(module), hooksDrop(module);
+        std::wstring file;
+        {
+            std::lock_guard<std::mutex> lock(g_pluginListLock);
+            if (p.entry < g_pluginList.size()) g_pluginList[p.entry].error = VH_PLUGIN_SWITCHED_OFF, file = g_pluginList[p.entry].file;
+        }
+        vhLog("plugin %ls switched off: it faulted 3 times (the last in %s); reload plugins to try it again", file.c_str(), what);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Plugin %s switched off: it kept crashing (see ViceHook.log)", utf8(file).c_str());
+        showNotification(msg);
+        return;
+    }
+}
+bool stoodDown() { return g_stoodDown; }
+
+VH_API void* getGameImage(size_t* size) {
+    if (size) *size = g_base ? ntOf(g_base)->OptionalHeader.SizeOfImage : 0;
+    return g_base;
+}
+
+// ---- Guarded memory (memRead, memWrite) ------------------------------------------------------------------------
+
+namespace {
+constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+constexpr DWORD kWritable = PAGE_READWRITE | PAGE_WRITECOPY;  // data pages only: code is never written here
+
+// Every page of [p, p+n) is committed, not a guard page, and has one of WANT's protections.
+bool pagesAre(const void* p, size_t n, DWORD want) {
+    auto a = reinterpret_cast<uintptr_t>(p);
+    if (!a || n == 0 || n > (64u << 20) || a + n < a) return false;
+    for (uintptr_t end = a + n; a < end;) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
+            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & want))
+            return false;
+        a = reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
+    }
+    return true;
+}
+bool copyGuarded(void* to, const void* from, size_t n) {  // no C++ objects here (__try)
+    __try {
+        memcpy(to, from, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+}  // namespace
+
+VH_API BOOL memRead(const void* address, void* out, size_t size) {
+    if (!out || !pagesAre(address, size, kReadable)) return FALSE;
+    return copyGuarded(out, address, size) ? TRUE : FALSE;
+}
+
+VH_API BOOL memWrite(void* address, const void* in, size_t size) {
+    if (g_stoodDown || !in || !pagesAre(address, size, kWritable)) return FALSE;
+    return copyGuarded(address, in, size) ? TRUE : FALSE;
+}
 
 VH_API int getNativeCount() { return static_cast<int>(g_natives.size()); }
 
@@ -1437,12 +1756,33 @@ VH_API int getPluginInfo(int index, char* name, int cap, uint32_t* error) {
     return copyOutUtf8(file, name, cap);
 }
 
+VH_API float getPluginTime(int index, float* most) {
+    std::lock_guard<std::mutex> lock(g_pluginListLock);
+    if (index < 0 || index >= static_cast<int>(g_pluginList.size())) return -1;
+    if (most) *most = g_pluginList[index].maxMs;
+    return g_pluginList[index].avgMs;
+}
+
 VH_API int getLogPath(char* out, int cap) { return copyOutUtf8(g_dir + L"\\ViceHook.log", out, cap); }
 VH_API int getGameBuildName(char* out, int cap) {
     const BuildInfo* b = knownBuild();
     return copyOutUtf8(b ? std::wstring(b->name, b->name + strlen(b->name)) : std::wstring(), out, cap);
 }
 VH_API bool gameStoryKnown() { return storyLayoutKnown(); }
+VH_API int getHookFeature(const char* name) {
+    if (!name || !*name || !GetProcAddress(g_self, name)) return -1;
+    if (g_off || g_stoodDown) return 0;
+    auto found = [](std::initializer_list<EnginePattern> ps) { return patternNeed(ps).empty(); };
+    // The exports that need more than the export: an engine function found by pattern, or the story programs' layout.
+    static const char* const kSpawn[] = {"spawnObject", "spawnVehicle", "spawnPed", "giveWeapon"};
+    static const char* const kStory[] = {"addStoryCash", "flowRun", "getFlowState", "setFlowRunning", "getFlowActiveNodes"};
+    for (const char* s : kSpawn)  // and the task layout of a known build
+        if (!strcmp(name, s)) return knownBuild() && found({P_PIN, P_UNPIN});
+    if (!strcmp(name, "phoneAppAdd")) return storyLayoutKnown() && found({P_NEWOBJ, P_YOUNG_SPACE});
+    for (const char* s : kStory)
+        if (!strcmp(name, s)) return storyLayoutKnown() && found({P_SCRIPT_CALL, P_YOUNG_SPACE, P_OLD_SPACE});
+    return 1;
+}
 VH_API int getHookBuild(char* out, int cap) {
     char b[128];
     snprintf(b, sizeof(b), "%d.%d.%d %s %s", kHookVersion >> 16, (kHookVersion >> 8) & 0xFF, kHookVersion & 0xFF,
