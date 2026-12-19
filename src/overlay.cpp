@@ -880,8 +880,9 @@ HFONT softFont(Soft& s, int px, int font = 0) {
     auto f = s.fonts.find(key);
     if (f != s.fonts.end()) return f->second;
     const FontFace& face = kFonts[font];
+    const wchar_t* family = getWinMacOverlay() ? L"Arial Unicode MS" : face.gdiFamily;
     HFONT made = CreateFontW(-px, 0, 0, 0, face.gdiWeight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, face.gdiFamily);
+                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, family);
     s.fonts[key] = made;
     return made;
 }
