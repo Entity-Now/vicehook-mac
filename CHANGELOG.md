@@ -2,6 +2,786 @@
 
 ## Unreleased
 
+- **A tab of a plugin's own in the Settings screen: `settingsSectionAdd`, `settingsSectionRemove`.** The Settings screen keeps its tabs in a
+  list that it fills each time it opens. A plugin's tab goes on the end of that list, with the label the plugin gives it. It has no rows yet:
+  the player can move to it and back out. Up to 4 tabs from all plugins, and a plugin's tabs go when it is unloaded. The console line
+  `settingstab` says how many tabs were added. Tested in game: the tab is last in the strip, the player moves to it and back out, and every stock tab
+  still opens (B12). Lua mods get the same as `vh.settings_tab_add(label)` and `vh.settings_tab_remove(id)`, 2 tabs per mod, taken out when
+  the mod unloads or reloads.
+
+- **An item the game knows, made from another item's info: `itemInfoAdd`, `itemInfoRemove`, `itemInfoHas`.** The game keeps its items in one sorted table.
+  `itemInfoAdd(newKey, cloneKey)` publishes a copy of that table with one more record, the record of an item the game has under a new key, so the game's
+  own lookup finds the new key. `itemInfoRemove` takes one out again, and a plugin reload gives every item and the game's own table back. Nothing is touched
+  until the first call. It only makes the item known: its model, its place in the wardrobe and its price are not set, and `giveItem` still turns such an item down (the game's give refuses it; a copy of a weapon, a clothing piece and cash were tried on 1.0.2.1). Lua has `vh.item_info_add`,
+  `vh.item_info_remove` and `vh.item_info_has`, and a mod's items are taken out when it closes (B54). The tables it publishes stay in memory until the game
+  closes, because the items the game makes from one point into it: each swap keeps about 2.8 MB, so a session allows 40 swaps.
+
+- **A plugin's own item in the weapon wheel: `wheelItemAdd`, `wheelItemRemove`, `wheelItemHas`.** By its catalogue key,
+  such as a weapon copy the mod's catalogue adds. The game drops items it doesn't count as owned when the session
+  starts, so ViceHook gives the item again whenever it goes missing. Remove and the plugins' reload take it out, but an
+  item the player had already is never taken. Lua has `vh.wheel_item_add`, `vh.wheel_item_remove` and `vh.wheel_item_has`.
+  The item's own name and an event when it's chosen aren't done yet (W26).
+
+- **A short gas or brake input for a car: `vehiclePedal`.** `VH_PEDAL_GAS` or `VH_PEDAL_BRAKE`, a value from 0 to 1 and a time of 1 to 200 ms,
+  sent through the game's own driver input path. It replaces what the driver is doing with that pedal for that long, so a plugin that holds a
+  pedal sends it each frame. Lua has `vh.vehicle_pedal` (B38).
+
+- **The phone-app example needs no UI mod.** It draws its own name under the tile and its own screen on the phone's
+  screen with `phoneScreenShow`: the name while the tile has focus, in the place of the game's own pill, and a screen when
+  the tile is chosen. Moving the focus or closing the phone takes them away. The game names and opens only its own apps,
+  so before this the example needed a UI mod made with vicerpf. That route is still there behind `kOwnScreen` in
+  `examples/phone-app/src/plugin.cpp`. Tested in game (B14). Newer than 0.28.1.
+
+- **Docs: reading Jason's and Lucia's weight, muscle and health.** Two natives the game has no name for read a lead's base ranks, and `vh.native` calls
+  them by id. The new example in docs/lua-api.md has the ids and the attribute numbers. A part of the self-test checks them in game for both leads (B38).
+
+- **The heap scan reads each part of the script heaps once.** On build 1.0.2.1 both GC spaces sit in one
+  allocation, and the scan walked it once for each, so it read the same memory twice. The mission check behind
+  `mission_started` and `mission_ended`, the story flow calls and the phone's message store read half as much now.
+
+- **Read the phone's text messages.** `phoneThreads` lists the player's message threads from the game's own store, with
+  how many messages each holds and the newest one. `phoneMessages` gives a thread's messages, oldest first. A message's
+  key is its text label, so `textLabelGet` gives its text. Build 1.0.2.1 only. The threads come newest first, the
+  order the Messages app lists them in. Each thread also says how many of its messages are unread, and `phoneMessageState` gives a
+  message's read and reply state. Lua mods get the same as `vh.phone.threads()`, `vh.phone.messages(thread)` and
+  `vh.phone.message_state(key)`. Newer than 0.28.1.
+- **A plugin can put up to 14 tiles on the phone's home screen.** It was six. The game's list holds 16 and the game
+  uses 10 of them, so more than six needed a longer array, which ViceHook now makes when the phone opens. The home
+  screen shows 24 tiles and does not scroll, so 14 is what fits. A 15th `phoneAppAdd` still gives FALSE, and if the game
+  ever has more tiles of its own, fewer of a plugin's are put there. Tested in game with 14 tiles (B14). Newer than 0.28.1.
+
+- **A ped's own movement speeds as game fields: `ped.locomotion.low_0` to `low_3` and `high_0` to `high_3`.** Floats in m/s, the four speed
+  bands of the ped's movement (band 3 is the sprint). `gameFieldGet` and `gameFieldSet` read and change them, from plugins and from Lua
+  (`vh.game_field`). They are the ped's own copy, so the game's shared speed tables are untouched, and a set holds until the game
+  recomputes the band (B38).
+
+- **A car's wheels: `vehicleWheels`.** Read only: each wheel's radius, how fast it turns, the load on it and its drive share, in the game's
+  own order. The rotation speed times the radius is the car's speed over the ground. Lua has `vh.vehicle_wheels`. It builds on
+  `handlingWheels`, so it adds no engine pattern (B38).
+
+- **The manifest.ini example in docs/lua-api.md was wrong.** It had notes after the values on the same line. ViceMenu only skips a whole line that starts with `#` or `;`, so a mod that copied the example got the note as part of its name, its `repo` and its `min_vicehook`. The notes are now on their own lines. Docs only, nothing in ViceMenu changed.
+- **A car's tyre grip.** `vehicleHandlingSet(car, VH_HANDLING_GRIP, value)` sets the grip on every wheel of one car (1 for
+  a banshee), and the other cars of its model keep theirs. At 0.5 a banshee slid at 17.6 m/s in a turn at 22 m/s where a
+  stock one slid at 3.1, and took 7.6 m to stop from 13 m/s against 4.9. It's held each frame, and reset and a plugin reload
+  put the car's own back. The handling test part brakes a car at half grip against a stock one (W21).
+- **A VISE plugin that reads the keyboard itself now sees the pipe's keys and a pad combo.** Modmee's F5 editor asks Windows
+  for the key, so a press from the `key` line (pipe or console) never reached it, and a pad player had no key to press. Now,
+  for code of a VISE plugin only, `GetAsyncKeyState` also says down for a key the `key` line holds and for a key a
+  `[padkeys]` line in `ViceHook.ini` holds while its pad combo is held (`F5=LB+RB+Y`). The game and every other reader get
+  what they got before. Nothing is mapped by default. Newer than 0.28.1.
+
+- **Skip the start-up screen: `[ui] skip_intro=1` in ViceHook.ini.** ViceHook presses A on the first pad every 2 s until
+  the game's scripts run, which gets past the "ACCOUNT PICKER / PLAYER" screen the game waits on at start-up. The presses
+  go into the game's own pad reads, so the window can be in the background. Off by default (B56).
+- **Hide the mouse cursor in play: `[ui] hide_cursor=1` in ViceHook.ini.** The cursor goes away over the game once the
+  mouse has been still over it for 3 s, and comes back at the next move. Off by default. It stays shown
+  while a plugin uses the mouse pointer. The console's `cursor` line says what it is doing (B56).
+- **A pause row can hand the press on to the game: `pauseRowPass`.** `pauseRowPass(id, TRUE)` makes a pick of the row go on to
+  the game instead of opening the row's page. The row is a copy of Settings, so what the game does is open Settings. The row's
+  function now runs before the page would open, so it can call `pauseRowPass` for that very pick. It is off until a plugin
+  turns it on, and it stays on until a plugin turns it off. Newer than 0.28.1.
+
+- **Plugins start even when no game script calls PLAYER_PED_ID.** ViceHook runs plugins and Lua mods on the game's script
+  ticks, which come from that call. A runner could run the game without any script making it, and then nothing started.
+  If no tick has come 20 s after the hook goes in, `GET_GAME_TIMER` ticks as well, on the same game script thread, once a
+  frame, and `ViceHook.log` says so. It's harmless when the game is just still loading. In a test with only the fallback,
+  plugins ticked about 15 times a second, not 30, as the script ViceHook picks calls `GET_GAME_TIMER` every other frame.
+
+- **A ped's ammo: `pedAmmo` and `pedAmmoSet`.** They read and set the rounds in the magazine and the total of the weapons a ped has
+  out on it, in the game's own ammo records, which the ammo natives don't reach on 1.0.2.1. The records are found through the pool
+  the game makes its weapon objects from, so nothing scans memory, and a weapon the game has no object for isn't listed. A write
+  changes each number only if it is still what was read. Lua has `vh.ped_ammo` and `vh.ped_ammo_set` (B38).
+
+- **A weapon type's aim numbers: `weaponStatGet`, `weaponStatSet` and `weaponStatClear`.** They read and change the spread of a
+  weapon's bullets and how its aim circle blooms and recovers (`accuracy_spread`, `recoil_accuracy_max`, `recoil_error_time`,
+  `recoil_recovery_rate`). The numbers belong to the weapon type, so a change is for everyone who holds that weapon, the player
+  and every ped, until it is given back or the plugins reload. Lua has `vh.weapon_stat`, `vh.weapon_stat_set` and
+  `vh.weapon_stat_clear` (B38).
+
+- **The on-foot camera's view: `cameraViewMode` and `cameraViewModeSet`.** They read whether the game is in third person (0) or
+  first person (2), and ask for one of them until it is given back. Nothing in the game changes until a plugin asks: ViceHook then
+  points the game's one call of its view switch at a stub of its own only until it has caught the camera component, and puts the
+  game's call back. If another mod has already changed that call, ViceHook refuses, says in ViceHook.log which module did, and
+  touches nothing. Lua has `vh.camera_view_mode` and `vh.camera_view_mode_set` (B38).
+
+- **Alert pages for plugins and Lua mods.** `alertOpen(heading, body, buttons)`, `alertUpdate`, `alertPoll`, `alertState` and
+  `alertClose`, newer than 0.28.1: the game's alert page with text of your own. A heading, a body of up to 4095 bytes and 1 to 4
+  buttons (pad A, B, X and Y). A press closes the page and `alertPoll` gives the slot of the last press once. Nothing calls into the plugin, so ask from
+  your tick. 8 pages at a time from all plugins, and a plugin's pages go when it is unloaded. The page only needs the game's alert
+  functions, so it works without the pause rows' patterns. Lua has `vh.alert.open`, `update`, `poll`, `state` and `close`. Tested
+  against a stand-in game: the limits, a press read once, update after a press, close then poll, a reload and a close of the mod,
+  and a ViceHook without the exports.
+- **A car's gear ratios.** `vehicleHandlingGet(car, VH_HANDLING_GEAR_COUNT, &n)` reads how many gears one car has, reverse
+  included, and `VH_HANDLING_GEAR_RATIO(n)` reads or sets each one, reverse first. They're the car's own, so the other cars of
+  its model keep theirs. At 0.6 times a banshee reached 14.3 m/s in 3 s where a stock one reached 18.6. Reset and a plugin
+  reload put the car's own back. The handling test part drives a car with lower ratios against a stock one (W21).
+
+- **Putting a piece on a ped by its key: `pedWornEquip`.** It asks the game to load the piece's asset, waits for it, and runs the game's
+  own equip command, so a key from `pedWornKeys` can put a piece on another ped (the equip command alone returned 0 without the
+  request). TRUE when the ped wears the piece afterwards. Lua has `vh.ped_worn_equip`. It adds pieces: `pedWornRemove` takes them
+  off (B38).
+
+- **A car's upshift point.** `vehicleHandlingSet(car, VH_HANDLING_UPSHIFT, value)` sets where one car's gearbox shifts up
+  (0.9 for a banshee), and the other cars of its model keep theirs. Lower, the car shifts up sooner and gains speed slower.
+  At 1.35 it stays in its gear: in a 4 s pull from standing it tops out about 16 m/s, where a stock banshee reaches 20.
+  It's the handling file's field `0x138D6563`, so the hash already worked, but it's the first of the file's fields shown
+  to change the driving. The handling test part drives a car at half and at 1.5 times against a stock one (W21).
+- **The key of each piece a ped wears: `pedWornKeys`.** It lists the pieces `pedWorn` lists, in the same order, and adds the
+  12-byte asset key for each piece, made by the game's own key builder for the ped's body, with a flag for a piece
+  the builder has no version of. Lua has `vh.ped_worn_keys`. `pedWorn` is unchanged. Tested in
+  the game on the player and on spawned peds (B38).
+
+- **The version notes say "Since X".** The docs, `sdk/inc/main.h` and the Lua type stubs said "Newer than X". They now name the release that
+  first has the thing, and "Since next" stands for the release being cut. `tools/doccheck.py` checks them against the release tags, and
+  `tools/release.ps1` turns "Since next" into the number before it tags.
+
+- **27 natives have names.** 14 fit the game's own order, its code, its scripts or a game run, and 13 are names we gave after running the native in the game (they start with `VI_`). `docs/NATIVE-NAMES.md` says how a name is checked. The old `_0x` names still work, and so does any name a plugin used before. The natives page and the console show the new names with their confidence.
+
+## 0.28.1 (2026-12-20)
+
+0.28.0 was tagged but not released: a test was out of date. Its changes, under 0.28.0 below, come out with 0.28.1.
+
+- **Fixed: another mod's hooks failed because ViceHook kept a second copy of the game mapped (#93).** Since 0.25.0,
+  ViceHook mapped a read-only copy of the game's file to find natives another mod had patched, and kept it for the whole
+  run. A mod that finds the game by scanning memory could take that copy for the game, and its hooks failed (Protagonist
+  Swap: "VirtualProtect failed"). ViceHook now unmaps the copy as soon as the natives are found. The self-test checks the
+  game is mapped once. With 0.25.0 to 0.28.0, `[natives] file_bytes=0` in ViceHook.ini avoids the copy.
+
+- **The warning for a script that doesn't wait gives the real limit.** The game ends itself 30 s after its last frame, not
+  about 25 s as the warning said. ViceHook.log now names the script at 2 s, 15 s and 25 s, with the seconds left. PLUGINS.md
+  and the Lua API say what the limit counts: any stall, a slow console line included. A test part runs a script that holds
+  the frame for 20 s and checks the game runs on (B50).
+- **Pause rows for Lua mods.** `vh.pause.row_add(label, text, fn)`, `vh.pause.row_remove(id)` and `vh.pause.row_state(id)`,
+  newer than 0.28.0: a row of the mod's own in the pause menu, on the plugin rows (`pauseRowAdd`). A mod has at most 2 rows. The game runs a
+  row's function on its UI thread, so the host calls `fn(id)` on its next tick, which is after the pause menu closes. A mod's rows go
+  when it unloads or reloads, and a pick that comes after its row or its mod is gone is dropped. Tested against a stand-in game: the
+  limits, a pick after the row was removed, after a reload and after the mod closed, and a full queue of picks.
+
+- **A bone's position and scale: `pedBoneTransformSet` and `pedBoneTransformClear`.** They move a ped's bone and scale it on top
+  of its animation, every frame, as `pedBoneRotationSet` turns it, and the bones under it follow. An offset is at most 1 m each way
+  and a scale 0.1 to 4. A bone's turn and its transform are separate, each with its own clear. Lua has `vh.bone_transform` and
+  `vh.bone_transform_clear`. It uses the same pose hook as the turn, which is still put in only when a plugin first sets a bone:
+  a game where none does keeps its own pose code (B38).
+
+- **Ten gearbox and engine fields for `gameFieldGet` and `gameFieldSet`.** `vehicle.gearbox.gear_count`, `.current_gear`,
+  `.target_gear`, `.first_forward_gear`, `.reverse_gear`, `.final_drive` and `.cvt`, and `vehicle.engine.speed`, `.idle_speed`
+  and `.redline_speed` (radians per second). No native reads these, so ViceHook finds the game's own getters of a vehicle's
+  transmission and drive and only uses a field when the gearbox looks like one. Tested in the game on a car that drives
+  off, from a plugin and from a Lua mod (B38).
+
+- **A ped's body controls: `pedBody` and `pedBodySet`.** `pedBody(ped, out, cap)` lists the named values the game shapes a
+  body with (fat and muscle of each part, breasts, hips) as an id and a value each, and `pedBodySet(ped, id, value)` sets one
+  through the game's own setter. Lua has `vh.ped_body` and `vh.ped_body_set`. Tested in the game on the player: the list, a move
+  of every control with pictures before and after, and the controls put back, from a plugin and from a Lua mod (B38).
+
+- **A row of a plugin's own in the pause menu.** `pauseRowAdd`, `pauseRowRemove` and `pauseRowInfo`, newer than 0.28.0.
+  The row sits below Settings. Picking it opens the game's own alert page with the plugin's label and text, and runs the plugin's
+  function. Up to 4 rows in all, and a plugin's rows go when it is unloaded. A row shows the next time the game reads the pause
+  menu's layout, which is when the pause menu first opens in a run, so add it from `ViceHookOnLoad`. The console's `PAUSEROW`
+  line gives a row's state while the pause menu holds the scripts, and `[debug] pause_probe=1` in ViceHook.ini turns on logging of
+  what the pause list holds. Tested in the game under larp: the row is in the list, Down gives it the focus, A opens its page and
+  runs the function, A on Back closes the page (B12).
+
+## 0.28.0 (2026-12-20)
+
+- **Three weapon carry limit fields for `gameFieldGet` and `gameFieldSet`.** `inventory.weapon_carry_limit.long`,
+  `.short` and `.third` are the numbers the game's room check counts the weapons the player carries against (2, 2 and 1).
+  They take no entity (Lua: nil), read as unavailable until the player's inventory is there, and a write takes 0 to 50.
+  Tested in the game against the game's own long gun setter, from a plugin and from a Lua mod (B38).
+- **Fixed: the game froze on a black screen at save load under Wine on macOS.** ViceHook read the running fiber
+  through `GetCurrentFiber`, which reads a slot that Wine on macOS (WinMac) doesn't fill. So scripts never gave the
+  thread back. It now reads the fiber through the thread's TEB, which works on Windows and Wine alike, and CI fails
+  on any `GetCurrentFiber` call in ViceHook's source. Thanks to LakshanSivakumar for tracking this down and showing
+  the fix (#89).
+
+- **Two more switches in ViceHook.ini, to find a crash beside other mods (issue 90).** `[textures] storage_hook=0`
+  leaves the game's storage alone: no hook on its file opens at startup, and no texture swaps. `[phone] read=0` keeps
+  ViceHook from reading the phone's home screen when a plugin asks. `ViceHook.log` now says when a plugin starts that
+  reading. docs/INSTALL.md has both.
+
+- **What a ped wears, piece by piece: `pedWorn`, `pedWornRemove` and `pedWornRemoveCategories`.** `pedWorn(ped, out, cap)` lists
+  the pieces of a ped's look as an item and a category each; `pedWornRemove(ped, item)` takes one off and
+  `pedWornRemoveCategories(ped, categories, count)` takes every piece of some categories off, through the game's own removal.
+  They give TRUE once the pieces are gone from the list. Lua has `vh.ped_worn`, `vh.ped_worn_remove` and
+  `vh.ped_worn_remove_categories`. `outfitSave`, `outfitApply` and `outfitRelease` are as before. Tested in the game: the list on the player
+  and a spawned ped, the removals on a spawned ped, from a plugin and from a Lua mod (B38).
+
+- **Four relationship fields for `gameFieldGet` and `gameFieldSet`.** `relationship.value` (0 to 100), `relationship.range_high`,
+  `relationship.range_low` (the range the story allows now) and `relationship.blocked`. They take no entity (Lua: nil), and
+  read as unavailable until the story has made the relationship object. Tested in the game against the game's own read and
+  set, from a plugin and from a Lua mod (B38).
+
+- **Fixed: `giveWeapon` and `vh.give_weapon` said true for a give that never arrived.** The game finishes the give task for a
+  key it makes no item of (a catalog-only copy of the pistol, 0x21BEDAE7, in a test run), and `giveWeapon` took that for
+  success while the ped's count stayed 0. It now looks at the ped after the give: true only when the ped has the weapon (one it
+  already had counts), false otherwise, and ViceMenu says "The game refused" for it. `giveItem` already did this. A new check
+  gives a key that can't arrive and expects false (B47).
+
+- **Fixed: a mod's map sprite showed as the bank icon on the pause map.** `mapSpriteAdd` sprites showed right on the
+  minimap, but the pause map drew the bank icon the sprite was copied from. The pause map now draws the mod's picture
+  too (#86).
+- **Four more weather fields for `gameFieldGet` and `gameFieldSet`.** `weather.time_offset`, `weather.season_count`,
+  `weather.season` and `weather.season_part`: the weather schedule's time offset, how many seasons there are, and the active
+  season and its part. They take no entity (Lua: nil). Tested in the game against the game's own season call, from a
+  plugin and from a Lua mod (B38).
+- **Five more weather fields for `gameFieldGet` and `gameFieldSet`.** `weather.stay_after_change`, `weather.releasing`,
+  `weather.hold_until`, `weather.scripted_type` and `weather.day_offset`: whether a timed change stays when it ends, the flag the
+  game's call `_0xB271E5BC174BBA1F` raises for a timed change, the time the weather is held until, the first type of a scripted
+  change and the schedule's day offset. Like the other weather fields they take no entity (Lua: nil). Tested in the game
+  against the weather natives, from a plugin and from a Lua mod (B38).
+
+- **VISE's packages with Luau install for ViceLuau.** `install.bat -Mod` now takes VISE's one-folder package
+  (`vise.mod.json`): it goes to `packages\<id>\`, its listed `.asi` plugins into the mods folder. A Luau mod in VISE's
+  `mods.json` goes into `scripts\` instead of being refused. `ViceLuau.asi` runs a package's entry after the plain
+  scripts, with `require("@/...")` for its own modules, `"@/..."` files, and `vise.mod`.
+- **Tested: ViceHook loaded before the game.** CI now loads ViceHook.dll the way VODKA and larp do, before the game
+  exists, then hands it a made-up game image. It must keep running and write no crash file, also with VISE's core
+  (built from its source) loaded first. The same test on 0.26.0's ViceHook.dll must fail, as 0.26.0 crashed there
+  (#87). Fixes for crashes players report now come with a check like this one.
+- **Fixed: a mod's radio station played in a car whose radio was off.** In a car whose radio nobody had switched on
+  or off yet, `radioStationTune` to a mod's station played its files even though the car's radio row said OFF. It had
+  been there since 0.27.0's fix for the radio being off. ViceHook now reads a second field of the car's radio that is
+  right in fresh cars too. Tested by tuning a mod station into a fresh car with its radio off, which stays silent,
+  and by switching the radio on and off from the car's menu (B46).
+- **`thumbGet` makes pictures of animals.** `thumbGet("ped", key, size)` draws an animal the same way as a vehicle or
+  a weapon, with a vicerpf newer than 0.8.0. For a person vicerpf says why it can't yet, and `thumbGetError` gives
+  that. Clothing comes later.
+- **A snapshot of the phone for Lua, and a counter for the home grid.** `vh.phone.state()` says whether the phone is open, which tile
+  last had focus, its place in the list, whether it is one of the game's or a tile a mod added, and a number that changes when the grid is
+  rebuilt. The number is the new `phoneHomeGeneration()`.
+
+- **Five weather fields for `gameFieldGet` and `gameFieldSet`.** `weather.snow_level`, `weather.forced_type`,
+  `weather.frozen`, `weather.change_type` and `weather.override_type` are the game's own weather state: the snow level, the
+  forced weather, the frozen flag, the type of a timed change and the override. They belong to no entity, so the entity
+  you pass is ignored (Lua: `vh.game_field(nil, "weather.snow_level")`). ViceHook finds each by the bytes of code that
+  uses it, so a build whose code differs says "unavailable" and why. Tested in the game against the weather natives,
+  from a plugin and from a Lua mod (B38).
+
+## 0.27.1 (2026-12-20)
+
+- **Fixed: the installer put a second hook next to VISE.** A layer with VISE beside its program (vise_core.dll) runs
+  VISE's own ViceHook.dll, and our ViceHook.dll in mods\ made two hooks, so the game crashed at start. install.bat
+  now asks: Enter skips that layer, Y installs ViceHook there anyway and says VISE's plugins may stop working. A run
+  that can't ask skips it. VISE's files are never touched.
+- **Fixed: a crash at startup under larp on Wine (#87).** Since 0.25.0, ViceHook could crash about a second after
+  it loaded, before the game's first frame. The first scan for natives ran over larp's own exe, before larp had
+  mapped the game. ViceHook kept that exe's file and then read the game's offsets in it. It now maps the game's own
+  file for the game, and uses it only when its time stamp and size match the game in memory. `[natives]
+  file_bytes=0` in ViceHook.ini turns that step off, if a setup still crashes there.
+
+- **Fixed: `ViceModSdk.asi` opened its F5 panel with no mods to show.** With nothing in `mods\gta6-mod-sdk\`, F5 still
+  drew a "No mods in mods\gta6-mod-sdk" panel and took F5, the arrow keys and Enter from the game, so another mod's
+  F5 hotkey did not work next to it (issue 85). With no mod loaded it now leaves the keys alone and draws nothing, and
+  the log says so.
+
+- **Fixed: a car's set mass now holds while someone drives it** (the known issue in 0.27.0). With a driver in, the
+  game sets a car's mass again every frame, after plugins run, so `VH_HANDLING_MASS` went back to the car's own. ViceHook
+  now hands the game the set mass at that point. In a test, a banshee held at 4 times its mass rose 0.25 m from a push
+  that lifted the other one 2.82 m, and covered 39 m in a 10 s drive against the other's 99.
+
+## 0.27.0 (2026-12-20)
+
+- **Paint by RGB, to the nearest colour the game has.** `paintNearest(slot, rgb, ...)` finds the paint part whose colour is nearest to
+  an RGB, and `vehiclePaintNearest(car, slot, rgb, ...)` puts it on a car, saying which colour it used and how far off it is.
+  The game has no custom RGB, only its palette's 250 colours in each of Paint slots 1 to 3 (slot 1 colours the body), 59 in slot
+  4 and 21 in slot 5. Lua has `vh.paint_nearest` and `vh.vehicle_paint_nearest`. docs/PAINT.md has the route to an exact colour
+  of your own, through vicerpf's mod loader.
+
+- **Badges on the phone's home screen, and its wallpaper.** `phoneHomeStatus` gives the game's tiles on the home screen with their
+  flags: bit 0 is the red notification dot. Lua has `vh.phone.home_status()`. The wallpaper is the UI picture with key
+  `c58e8a5d46542b25`, which `uiPictureSwap` replaces like any other; `vh.phone.wallpaper_set(dictionary, texture)` and
+  `vh.phone.wallpaper_restore()` do that and give it back when the mod closes.
+- **Fixed: switching the car radio on or off could crash the game after `radioStationTune`.** It put a request of
+  ViceHook's own in the car radio's list, and the game hit a breakpoint on it when the car's menu switched the radio,
+  with any station tuned. `radioStationTune` now retunes the car's own request in place, and `radioStationTune(0)` gives
+  it back. Tested by switching the radio off and on from the car's menu after tuning, and by three tunes in a row (B13).
+- **Fixed: a mod's radio station kept playing with the radio off.** A station from `radioStationAdd` played its files
+  while it was the car radio's selected station, even with the radio switched off. It now plays only while the radio is
+  on, and stops when the player switches it off (B13).
+- **The installer brings vicerpf 0.8.0.** When no vicerpf is on the PC, install.bat now puts in 0.8.0, not 0.7.0.
+  Texture swaps (`textureReplace`) need 0.8.0 or later, and vehicle and weapon pictures (`thumbGet`) need a vicerpf
+  newer than 0.7.0.
+- **ViceHook.log says what a covered game holds back.** When another program covers the game, the line now reads
+  "a player's own pad waits until the game is in view; pipe presses still pass", and the console's `view` says
+  "covered" in place of "held". The old wording made it look as if test scripts' presses waited too.
+- **How fast a car can turn.** `vehicleHandlingSet(car, VH_HANDLING_TURN_CAP, radiansPerSecond)` caps one car's
+  turning and leaves the others of its model alone. A banshee's is 6.28, one full turn a second. In tests, a banshee
+  capped at 0.5 turned 25 to 30 degrees in a second with the stick held fully left, and the other one 68 to 86.
+- **A held value lets go of a deleted car.** Each frame ViceHook checks the car still exists and is the same car
+  before it writes a held mass, speed cap or turn cap again, so nothing is written to a car that took its place.
+- **Known issue: `VH_HANDLING_MASS` may not hold.** In some situations the game puts its own mass back within a
+  frame, so a set mass reads and acts as the car's own. Being fixed (W21).
+- **tools/live.py only says the view now.** In 0.26.0 it failed a part when another program covered the game. But
+  its own pad presses reach the game whatever covers it, so a terminal in front failed whole runs for nothing. It still
+  says the view at each part's start, and what covers the game if that changes during the part.
+
+## 0.26.0 (2026-12-20)
+
+- **The console's `view` line says whether pads reach the game**: in front, in plain view behind another program, or
+  held, with the program that covers it. It answers on the pipe's own thread. tools/live.py asks it at each part's start
+  and fails a part at once, with that reason, when the pads are held.
+- **`worldGetAll` works under VODKA 0.8.1.** The peds and objects pools failed there with "the pool's entities
+  can't be read", because the pool isn't readable in one piece. ViceHook now reads it region by region when that
+  happens and leaves out only slots it can't read (vicehook #83).
+- **The console's `pad` holds the sticks too**, for test scripts: `pad LX=-1 RT 3000` steers fully left with the
+  throttle down for 3 seconds. `LX=`, `LY=`, `RX=` and `RY=` take -1 to 1.
+- **Reading the phone's home screen.** `phoneHomeApps` lists the ids of the game's tiles on it, `phoneFocusedApp` says which
+  one has focus, and the event `phone_select` says when the player chooses an item. Lua has `vh.phone.home_apps()` and
+  `vh.phone.selected_app()`. Tiles a plugin added with `phoneAppAdd` are not in the list.
+
+## 0.25.0 (2026-12-20)
+
+- **Fixed: ViceHook stayed off beside a mod that detours native handlers (#75).** A mod that writes a jump over the
+  start of a game native, as bbc-mods does to four timer natives, hid that native from ViceHook. If it was one ViceHook
+  needs for its tick, ViceHook stayed off. ViceHook now reads those natives from the game file's own bytes and binds
+  them anyway. ViceHook.log says how many it bound that way. Tested in 10 launches under larp with four natives
+  detoured first.
+- **Texture swaps while the game runs.** `textureReplace` gives a store texture a PNG's picture with no rebuild or
+  restart. It shows from the next time the game streams the texture in, and goes when the plugin removes it or
+  reloads. `textureSwapAdd`, `textureSwapRemove` and `textureSwapReads` are the parts. docs/PLUGINS.md "Texture swaps".
+
+## 0.24.0 (2026-12-19)
+
+- **ViceHook.log says when it can't read a PlayStation pad.** A DualSense or DualShock 4 found but not opened for
+  reading now gets one line with the error, and "another program holds it alone" when that's why.
+- **A car's own top speed.** `vehicleHandlingSet(car, VH_HANDLING_SPEED_CAP, metresPerSecond)` caps one car's speed
+  and leaves the others of its model alone. Every car read so far has a cap of 150 m/s. In a test a banshee capped at
+  8 drove no faster than 8.00 m/s, and the other one reached 14.8. ViceHook holds the cap each frame, like the mass.
+- **Gradients and clip rectangles.** `drawGradient` fills a rectangle with a fade between two colours, top to bottom
+  or left to right, with rounded corners if you like, or draws just its outline. `clipBegin` and `clipEnd` keep what is
+  drawn between them inside a rectangle, for a list that scrolls in a panel; clips nest and move with a layer. For a
+  canvas you draw once and show each frame, use a layer. Lua has `vh.draw.gradient`, and `vh.draw.clip` now has an
+  exact edge, and a clip a mod leaves open is ended when its function returns.
+- **Radio stations of a plugin's own.** `radioStationAdd("radio_my_fm", "My FM", folder)` puts a station on the game's
+  radio and plays the sound files in `folder` one after another while the player listens to it. `radioStationTune`
+  puts the player's car radio on any station, ours or the game's, and `radioStationNow` says which one plays.
+  `radioStationIcon` and `radioStationRemove` change or take it off. In a test the game counted the new station, the
+  car's radio stayed on it and its three files played in order. Picking it on the radio wheel isn't checked yet.
+- **Draw on the phone's screen.** `phoneScreenShow(layer)` puts a layer you recorded with `layerBegin` and `layerEnd` on
+  the in-game phone's own screen, drawn over what the game shows there while the phone is open. The screen is 512 x 1024
+  pixels, so `x` and `y` run 0 to 1 across and down it. A colour that isn't opaque lets the game's screen show through.
+  `phoneScreenShow(0)` gives the game's screen back. `phoneScreenOpen()` says whether the phone is open now. Lua has
+  `vh.phone.show(layer)`, `vh.phone.hide()`, `vh.phone.is_open()` and `vh.phone.screen()`. The console has `phone`.
+- **A warning when a save starts with mods on.** When the game's autosave starts and a plugin or Lua mod is on, ViceMenu
+  shows a short notice naming up to three of them: the save may not load without them. Misc has a toggle to turn it off
+  (`saveWarning` in ViceMenu.ini). A save from the pause menu is not seen.
+## 0.23.0 (2026-12-19)
+
+- **Mac, through WinMac (preview, untested on a Mac).** WinMac runs the game on Apple Silicon Macs and loads
+  ViceHook from the `mods` folder beside its `winmac.exe` (with `WINMAC_MODS=1`). `install.sh` now works on macOS and
+  finds that folder. In WinMac's Metal mode ViceHook draws its overlay through WinMac's `winmac_overlay_*` calls when
+  WinMac has them, and without them runs with no overlay. ViceHook.log says which GPU mode WinMac is in and how the
+  overlay is drawn. docs/INSTALL.md has the steps.
+- **The console's `pad` presses LT and RT too.**
+- **`thumbGetError` says why `thumbGet` refused**: a kind with no pictures yet, a key that isn't one `catalogGet` gives,
+  or a size outside 16 to 1024.
+- **When the game dresses a ped.** `pedsDressed` lists the peds the game dressed itself in the last frame, as it
+  makes them, streams them in or changes them in its scripts, and the event `ped_dressed` says how many. With
+  `outfitSave` and `outfitApply` a plugin can keep a look on a ped. A saved look comes back piece for piece, pieces
+  with no catalogue name included.
+
+## 0.22.0 (2026-12-19)
+
+- **Pictures of vehicles and weapons.** `thumbGet("vehicle", key, 256)` gives a texture of the car for `drawImage`, made
+  on your PC from your own game files the first time (a few seconds) and kept after that. Weapons work the same way. It
+  needs a vicerpf newer than 0.7.0. Peds and clothing come later. Lua has `vh.thumb(kind, key, size)`, which gives the
+  texture, or nil and `"pending"` while it is made.
+- **A car's own mass.** `vehicleHandlingSet(car, VH_HANDLING_MASS, kg)` makes one car heavier or lighter without
+  touching the others of its model. A banshee at four times its 1565 kg covered about a sixth less road in 10 s than a
+  normal one. The game puts its own mass back while a car drives, so ViceHook writes the set mass again each frame.
+  The handling file's other values can be set per car by their hash too, but the game only uses them for its speed
+  estimate and for where AI drivers aim, not for how the car drives. `vehicleHandlingReset` undoes both.
+- **Fixed: `OBJECT::GET_CLOSEST_OBJECT_OF_TYPE` takes a position.** Its first argument was typed as an entity. The
+  game reads it as x, y and z, like GTA V's, so it is now a `Vector3` in natives.h, the Lua and JavaScript types, the
+  Rust crate and the console.
+- **What a script owns against the game's limit.** `scriptSpawnCount` says how many vehicles, peds and objects the
+  calling script owns and the most the game lets it own (98 vehicles, 120 peds), and `scriptSpawnCounts` lists every
+  script thread's counts. `spawnVehicle` and `spawnPed` now refuse at the limit at once, with the count in ViceHook.log,
+  instead of waiting about 18 seconds and failing. Letting one go or deleting it makes room.
+
+## 0.21.1 (2026-12-19)
+
+- **Luau scripts can emit with no payload.** A script that called `vise.events.emit(name)` with no second argument was
+  turned off with "a no value can't be JSON". It now sends `null`, as an explicit `nil` already did, and the script goes
+  on. Leonida Patrol v1.1.6 does this.
+
+## 0.21.0 (2026-12-19)
+
+- **The newest vicerpf wins.** When ViceHook finds more than one vicerpf.exe (in `%LOCALAPPDATA%\ViceHook\vicerpf`, beside
+  ViceHook.dll and on PATH), it asks each for its version and uses the newest, and ViceHook.log says which. Before, the
+  first one found won, so an old copy in `%LOCALAPPDATA%` hid a newer one. `exe=` in ViceHook.ini is still used as named.
+- **vicerpf 0.7.0 in the release zip**, with its mod loader 0.2.2 (it was 0.4.0 and 0.1.0). `catalogGet` needs 0.7.0, so
+  the catalogues now work with the bundled copy.
+- **Which parts fit a car, and what a wheel step is worth.** `vehicleModFits` says whether a part suits a car (the car's
+  own model names it, or no model does), so a roof siren is a 0 on a banshee, and `vehiclePartValue` gives a wheel
+  step's rim size, wheel size or width as a number. Both read the catalogues of vicerpf 0.7.0 or newer.
+- **Update check.** `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus` and `updatesList` are an opt-in
+  check for a newer ViceHook and newer plugins. It's off until you say yes (`[updates] check` in ViceHook.ini, or `updates
+  yes` in the console), and with it off ViceHook makes no request. With it on, ViceHook asks GitHub's releases API about
+  itself and about each plugin whose manifest has `version` and `github`, once per start, and lists the new release
+  files with their SHA-256. Nothing is downloaded. docs/PLUGINS.md says exactly what is sent. ViceMenu's question and
+  its Misc toggle set it, and Misc > Updates lists what it found, each newer release with its file and SHA-256.
+- **A plugin can say what it needs.** `MyPlugin.manifest.ini` beside `MyPlugin.asi` names the oldest ViceHook it runs
+  on, the exports it calls and the tools it runs. When one is missing ViceHook doesn't load it, and says which one in
+  ViceHook.log and a notification. `install.bat -Doctor` checks the same (docs/PLUGINS.md).
+- **License plates.** `vehiclePlateGet` reads the text on a car's plate and `vehiclePlateSet` gives a car its own text.
+  The game draws a plate once, about a second after the car is made, so call `vehiclePlateSet` right after
+  `spawnVehicle`; a plate that is drawn already can't be changed. The console has `plate get` and `plate set`. Lua has
+  `vh.vehicle_plate` and `vh.vehicle_plate_set`; the second one returns `false` for a plate that is drawn.
+- **Who an entity belongs to.** `entityOwnerSet` tags an entity with a mod's name, and `entityOwnerGet` and
+  `entitiesOwnedBy` read the tags, so cleanup tools and other menus can leave other mods' entities alone or ask first.
+  A tag lasts as long as its entity. Lua has `vh.entity_owner` and `vh.entities_owned`.
+- **One stack of who has input.** A menu or window pushes an input owner when it opens (`inputOwnerPush`) and pops it
+  when it closes. Only the owner on top gets keys, the pad and the mouse, so two menus open at once no longer both
+  move on one key press. ViceMenu uses it. Lua has `vh.input_owner`, `vh.input_owner_close` and `vh.input_is_top`.
+- **Cached layers.** `layerBegin` and `layerEnd` record a group of drawing calls once. `layerDraw` draws them again
+  with one call, moved where you like, so a panel that seldom changes costs the plugin almost nothing each frame. Lua
+  has `vh.layer_begin`, `vh.layer_end` and `vh.draw.layer`.
+- **Blur behind a panel.** `drawBlur` blurs the game's picture in a rectangle, with a tint over it, when the overlay
+  draws in the game's frame (`in_frame=1`). Lua has `vh.draw.blur`.
+- **Styled text.** `textStyleCreate` makes a style once: an outline, a shadow (soft or hard), a top to bottom
+  gradient, letter spacing, kerning on or off, and a box to wrap in or shrink to fit. `drawTextStyled` draws text in
+  it, and `drawGameText` draws it in one of the game's own fonts. Lua has the same in `vh.text_style`,
+  `vh.draw.text_styled` and `vh.draw.game_text`.
+- **Test a C++ plugin without the game.** vhsim, the plugin simulator (`SDK/sim`), runs a plugin against a stand-in
+  ViceHook.dll. It picks menu items, presses keys, gives natives the values you set and writes down each native the
+  plugin calls by name, so a test checks them with `--expect`. The C++ template builds it and runs its own test in it on
+  every push (sdk/sim/README.md).
+- **`vh`, a tool for mods.** `vh new lua|cpp|rust|js|cs NAME` makes a mod from the templates, `vh test` runs its tests
+  (or builds it), `vh package` makes the zip `install.bat -Mod` takes, `vh deploy -Mods FOLDER` puts it in one mods
+  folder, and `vh doctor` checks every one. It's `vh.bat` in the release zip, with the templates beside it. A mod's
+  own repository can run `vh test` on GitHub with the `test-mod` action (docs/vh.md).
+- **A VS Code extension.** `vicehook-<version>.vsix` in the release: native names inside `vh.native("...")` for Lua
+  and JavaScript, the game's log in a panel beside your code, Lua and console lines run in the game, and new Lua mods
+  and scripts from the templates. A saved Lua mod or script reloads by itself, so a mod is edited, reloaded and its log
+  read without leaving the editor. It talks to the game through the control pipe (vscode/README.md).
+- **Room left in the pools.** `poolCapacity` says how many peds, vehicles or objects the game has now and how many
+  each pool holds. A script's own spawns stop sooner than a full pool (98 cars, 120 peds) until it lets each one go:
+  `docs/PLUGINS.md` has the numbers.
+- **Screenshots.** `captureScreen(path, overlay)` saves the game's frame as a PNG wherever you say, the game's
+  picture alone or with the overlay in it, and `captureScreenState` tells when the file is written. The console's
+  `frameshot` uses it.
+- **The game's catalogues.** `catalogGet("weapon")` gives every weapon as JSON, and the same for vehicles, peds,
+  clothing, kits, vehicle parts, paints and shop items. Each has a key that stays the same, and a name in the language
+  the game shows. vicerpf (0.7.0 or newer) reads them from your own game files once per game build.
+- **A support bundle.** The console's `bundle` (or `supportBundle` for a plugin) zips ViceHook.log, the other logs,
+  the crash report, the settings files, the plugin list, the mods folder with each file's version, the layer, the
+  runner and the game build into one file next to ViceHook.dll. Nothing is sent. Look through it before you post it:
+  your Windows user name is written as %USERPROFILE%, but a log can still hold other personal text.
+- **More of the game from scripts.** The MCP server has `player` (position and a teleport), `world` (clock and
+  weather), `stats` (frame time, pools, memory), `log_stream`, `pad` sequences and `wait_until`. The console has
+  `pools`, how full the ped, vehicle and object pools are.
+- **Which test runs passed.** `tools/results.py` indexes a PC's in-game runs, one line each (job, commit, verdict,
+  counts, parts, time, each check), and names the checks that passed and failed on the same build.
+  `tools/status.py` writes a status page of both test PCs: queues, the running step, the last results, locks and
+  memory.
+- **Pictures of the map's index lists.** `selftest: legendpic NAME [tab=K]` pictures each tab's list, or one tab's list
+  a page at a time, to be read.
+- **Lua: your own pictures where the game shows its own.** `vh.picture_dictionary` loads a texture dictionary your mod
+  streams, `vh.map_sprite` makes a map sprite from one of its pictures, and `vh.map_sprite_swap` and `vh.ui_picture_swap`
+  answer a stock map sprite or UI picture (a phone icon, say) with yours. A mod gives back only what it swapped, when it
+  closes or reloads.
+- **Fixed (Lua):** an item, label, time-cycle variable, marker sprite or weapon given as a number that has a fraction,
+  or is over 32 bits, is now an error. It used to be hashed as text (`65.5`) or cut to its low 32 bits.
+
+## 0.20.0 (2026-12-18)
+
+- **A script that doesn't wait is named in the log.** A plugin's script holds up the frame until it waits, and after
+  about 25 s the game's own hang watchdog ends the game. ViceHook.log now names the plugin after 2 s and again after
+  15 s, and writes the log out at once in case the game goes. The docs for `WAIT` and `vh.wait` say how to split long
+  work.
+- **Test fixtures.** A self-test part asks `tools/live.py` for a ready state by name (`onfoot`, `penthouse`, `keys`,
+  `car`, `pausemap`) and gets it set up and checked first, in about 3 s; the MCP server has it as `fixture`.
+- **`money` in the console.** It prints the wallet, stash, checking and savings on one line, and checking says "not open"
+  for a save whose account the game hasn't opened yet, so a test can tell that from $0.
+- **Keys in use.** A plugin says which keys or pad combo it uses with `inputClaim`, and a Lua mod with
+  `vh.input_claim`. When two want the same keys, or one takes a key the runner (larp, VODKA, darner, VIctory,
+  FoxHound) or ViceHook already has, ViceHook.log says so. ViceMenu's Keys > Keys in use page lists every claim, the
+  ones that clash first, then the runners' own keys and the keys of the VISE mods we know. Claiming takes no key away,
+  so nothing stops working when two mods want one.
+- **A mod's pictures where the game shows its own.** `mapSpriteAdd` gives a map marker a sprite of the mod's own,
+  `mapSpriteSwap` shows a mod's picture in place of one of the game's sprites, and `uiPictureSwap` does the same for a
+  picture of the game's UI, such as a stock phone icon. The pictures come from a texture dictionary the mod ships as a
+  loose file for vicerpf's mod loader. A plugin reload puts the game's own back.
+- **`tools/jobcheck.py`** checks a job file for the second PC before it's queued, for the setup faults that
+  cost whole runs (see docs/CONSOLE.md, "Jobs for a second PC").
+- **Game font text that stays sharp at any size.** `gameAtlasSdf` gives the game's fonts as one distance field picture,
+  and `drawImagePartSdf` draws from it at any size and colour without the edges going soft. ViceHook draws the field
+  from the fonts' outlines itself, and the overlay turns it into sharp text on the CPU, so it works where the overlay
+  draws in software too.
+- **Game functions and fields by name.** `gameFn("uilog.objective.set")` gives an engine function or global by a name
+  that stays the same from build to build. `gameFieldGet` and `gameFieldSet` read and write a field of a vehicle or a
+  ped by name (`vehicle.top_speed_modifier`, `vehicle.siren.state`, `ped.knock_off_vehicle`). ViceHook reads where
+  each field is out of the code of a native that uses it, so on a build whose code differs the field says
+  "unavailable" and why, never a wrong address. Lua has `vh.game_field`, `vh.game_field_set` and
+  `vh.game_field_info`. The list is in docs/PLUGINS.md.
+- **The game's fonts at any size.** `gameAtlasAt` makes the font atlas at the size you ask for, of every font or one
+  alone, so big text stays sharp: pricedown alone at 180 px is one picture of about 2000 x 1600.
+- **Rust, C and Zig plugins.** `sdk/rust/vicehook` is a Rust crate for plugins: `vicehook::sys` has every export,
+  made from `sdk/abi/exports.txt`, and `vicehook::natives` every native, typed. `vicehook::plugin!` sets up the script
+  and the keys. `template-rust` builds a plugin with `cargo build`. `examples/c` and `examples/zig` do the same from
+  the plain C header. All three put a Banshee in front of you on F7. See docs/rust.md.
+- **Bone poses.** `pedBoneRotationSet` turns one of a ped's bones on top of its animation, every frame, and the bones
+  under it follow, so a turned forearm carries the hand. `pedBoneRotationClear` gives it back, and a plugin reload
+  clears them all.
+- **giveItem tells you when the game gave nothing.** It returned TRUE once the game took the request, even when
+  the game then turned the give down or the item never reached the ped. Now it is TRUE only when the ped got it (a
+  weapon it hadn't had, or more of the item), and ViceHook.log says when it didn't.
+- **Test runs: the map's index.** A self-test part can ask `tools/live.py` for pictures of the pause map's index, one
+  per tab, with `selftest: pausemappic NAME`. ViceHookTest's `pausemap` part checks it. `live.py`'s window pictures
+  also come out right with Windows scaling on: a game window that isn't DPI aware used to come with black around it.
+- **Fixed: ViceHookTest's done line after a part reloads the plugins.** It counted only the checks after the reload.
+- **Fixed: one line could block the control pipe while the game was paused.** The pause menu holds the game's
+  scripts, and a pipe line that needs them (a native, say) waited for them with no limit, so not even `pad B` got
+  through to close the menu. Now such a line gives up after 10 s with `ok` false, and the pipe takes the next line.
+- **Lua: the game's own fonts and button icons.** `vh.game_atlas` gives the game atlas, with its fonts and icon
+  names, and `vh.game_atlas_glyph` and `vh.game_atlas_icon` say where each glyph and icon sits in it. `vh.draw.image_part`
+  draws part of a picture, so a mod can write in pricedown or show a button icon.
+- **Lua: bone poses.** `vh.bone_rotation(ped, "SKEL_L_FOREARM", 0, 0, 80)` turns a bone, by its tag or its name,
+  and `vh.bone_rotation_clear` gives it back. A mod's own turns are given back when it closes or reloads.
+- **Lua: the game's fonts at another size.** `vh.game_atlas("pricedown", 180)` makes the atlas of one font at 180 px to the em,
+  and `vh.game_atlas(nil, 64)` of every font at 64, so large text stays sharp. Pass that table to `vh.game_atlas_glyph` and
+  `vh.game_atlas_icon` to find a glyph in it.
+- **Lua: sharp game fonts at any size.** `vh.game_atlas_sdf("pricedown")` gives the font as a distance field, and
+  `vh.draw.image_part_sdf` draws a part of it sharp at any size and in any colour.
+
+## 0.19.0 (2026-12-18)
+
+- **The game's fonts and button icons for your own UI.** `gameAtlas` gives one picture with the glyphs of the game's
+  17 fonts and its 38 pad button icons, and `gameAtlasGlyph` and `gameAtlasIcon` give where each one is. ViceHook
+  draws them itself from the outlines in your own game files (vicerpf copies the two files out). `drawImagePart`
+  draws part of a picture, so a mod can write a word in pricedown or show the A button.
+- **Where a plugin's script faulted.** The log line for a script that faults now says where, as
+  `module+offset`, and for an access violation the address it read or wrote:
+  `faulted (0xC0000005) at MyPlugin.asi+0x1A2B, writing 0x10`.
+- **Fixed:** a plugin built for a newer ViceHook made Windows show an "Entry Point Not Found" box at start, which
+  held the game until it was closed. Now only `ViceHook.log` says what the plugin needs, as it already did.
+- **JavaScript and TypeScript scripts.** `ViceJS.asi` runs `.js` files from `mods\js\` on QuickJS, each on its own,
+  and runs a file again when you save it. `vh.native` takes every native by name, and `SDK\js\vh.d.ts` types them
+  all for TypeScript, so a wrong argument is an error before the game starts: `docs/javascript.md`.
+- **The game's running scripts.** `scriptList` lists them with their name hashes, `scriptStatics` finds a running
+  script's statics, `scriptNativeAs` runs a native as another script, and `scriptFunctionCall` calls a function of
+  a program by its hash. The story flow calls now find their program the same way, so they no longer rely on a fixed
+  address.
+- **C# scripts.** `ViceHook.NET.asi` runs `.cs` files from `mods\dotnet\scripts\` on .NET 8, compiled when the game starts
+  and again when you save one. A script derives from `Script` and gets every native by name, `Ped` and `Vehicle`
+  classes, `World.CreateVehicle` and the keys. A compile error names the file and line. It ships in a zip of its own
+  (`ViceHook-dotnet-<version>-x64.zip`) and needs the .NET 8 runtime: `docs/csharp.md`.
+- **Lua: the mod loader's loose files.** `vh.stream_files` lists the loose streamed files vicerpf's mod loader
+  registered, a page at a time, and `vh.stream_files("clip_dictionary")` just the custom animations. It needs
+  `vicerpf_mods.dll` 0.2.2 or newer.
+- **gta6-mod-sdk mods run unchanged.** `ViceModSdk.asi` loads the mods in `mods\gta6-mod-sdk\` (the DLLs that
+  export `victory_mod_query`) and gives them that SDK's API on ViceHook, with its F5 menu. It stands aside when the
+  SDK's own `gta6-mod-sdk.dll` is loaded. What works and what doesn't yet: `docs/porting/from-gta6-mod-sdk.md`.
+- **Lua: shop lists.** `vh.shop_items` reads a shop's list, `vh.shop_item_add` and `vh.shop_item_remove` change
+  what it offers, the gun counter included, and `vh.shop_clear` undoes a mod's changes. They're undone when the mod
+  reloads too, and a change another mod made since is left alone.
+- **Shop item lists.** `shopItemAdd` and `shopItemRemove` change which items a shop offers, the gun counter
+  included, until the plugins reload. `shopItems` reads a shop's list. Each item goes under one of the shop's
+  categories, as in the game's own catalogue.
+- **The loose files a mod streamed.** `streamFiles` lists the models, map files and clip dictionaries the game
+  registered through vicerpf's mod loader (0.2.2 or newer), each with whether it replaced a game file or was added.
+  `VH_STREAM_CLIP_DICTIONARY` lists only the custom clip dictionaries.
+- **Lua: clothing and awards.** `vh.item_count` reads how many of an inventory item a ped has, and `vh.item_award`
+  grants one of the game's awards, the way the game gives its clothing. An award stays with the save, and a reload or
+  uninstall doesn't take it back.
+- **Money into BuckMe checking.** `moneyAdd(VH_MONEY_CHECKING, amount)` puts money into checking the way the game
+  deposits it, read back with `moneyGet`. It needs a save where the account is open (from Buck Me, in chapter 1);
+  before that it says no and nothing moves. Family Savings and taking money out of the bank aren't done yet.
+- **Clothing that stays with the save.** `itemAwardGrant` grants one of the game's awards into the player's
+  inventory the way its own scripts do, and an award is how the game gives clothing: 0xA7328FCC gives a set of 14
+  pieces. `itemCount` reads how many of an item a ped has, so a piece in the wardrobe counts 1.
+- **Lua: time-cycle values.** `vh.timecycle_var` reads one of the game's time-cycle values by name, such as
+  `"postfx_exposure"`. `vh.timecycle_var_set` holds one over the weather and the game's modifiers, and
+  `vh.timecycle_var_clear` gives it back. A mod's held values go back when it reloads.
+- **ViceLuau runs nofilter.** VISE's `_SET_TIMECYCLE_VAR_OVERRIDE`, `_CLEAR_TIMECYCLE_VAR_OVERRIDE` and
+  `_GET_TIMECYCLE_VAR` now work in `.luau` scripts. One difference: while a value is held, `_GET_TIMECYCLE_VAR`
+  reads the held value, not the game's own from under it.
+
+## 0.18.0 (2026-12-18)
+
+- **Both MCP servers side by side.** `docs/CONSOLE.md` shows how to add vicerpf's server (0.6.0 and later) next to
+  `tools/mcp.py`, so one client can read an archive, pack a mod and check it in the running game.
+- **Fixed: Modmee's menu pages didn't show in ViceMenu.** Its menu code is in a second DLL, which looks for
+  vise-menu.asi by walking the loaded modules. DLLs that a VISE plugin loads itself now find ViceHook's menu table
+  too, so Modmee's "Look" and "Become someone" pages show under Plugins.
+- **Streamed files in a mod package.** `data/stream/<name>` holds models, map files, clip dictionaries and archetype
+  files as `vicerpf mod pack --loose` writes them, read by vicerpf-modloader 0.2.1 or newer. A file with one of the
+  game's names replaces it, a new name is added. A clip dictionary under a new name doesn't play yet (docs/PACKAGE.md).
+- **Lua: marker icons, colours and sizes.** `vh.marker_sprite`, `vh.marker_colour` and `vh.marker_scale` change a
+  mod's marker, and `vh.marker_info` reads back its style, icon, filter row and size. Colours go by name, such as
+  `"red"` or `"light_blue"`.
+- **Fixed: `tools/live.py` passed a part whose pictures failed.** It printed PASS from the part's own checks, and
+  the picture check ran after it. Now it checks the pictures before the verdict, so a failed picture fails the part.
+- **`selftest: fixedpic NAME` for before and after pictures.** `tools/live.py` takes them from one fixed camera, with
+  a pad press first so the HUD stays up and a wait for the change to show.
+- **Single time-cycle variables.** `timecycleVarGet` reads one variable's value this frame (by the joaat of its name,
+  `postfx_exposure` or `light_dir_mult` for example), and `timecycleVarSet` holds one at a value until
+  `timecycleVarClear` or a reload. It goes through the game's own modifier list, so nothing else of the look changes.
+- **Porting guides.** `docs/porting/` says how to move a VISE plugin or Luau script, a ScriptHook VI plugin or a
+  Menyoo DX12 plugin to ViceHook's own API, in English and Chinese. Each has a worked port in `examples/ports/`, and CI
+  builds them and runs the Lua port's test.
+
+## 0.17.0 (2026-12-18)
+
+- **ViceHook runs under Kelvaroq.** Kelvaroq maps the game itself and loads only "script hooks", so it gets an adapter,
+  `ViceHookKelvaroq.dll`: put it beside `ViceHook.dll` and add it on Kelvaroq's Mods page with **Add a script hook…**
+  (loader/LOADER.md). For a launcher of its own kind, `gameImageSet` tells ViceHook where the game is mapped.
+- **Fixed: `mapMarkerColour` changed nothing.** The game's colour native only colours blips that have another object
+  behind them, and a marker has none. It now puts on one of the game's blip modifiers that sets a colour:
+  `VH_MARKER_COLOUR_RED`, `_GREEN`, `_LIGHT_BLUE`, `_YELLOW`, `_GOLD`, `_ORANGE`, `_PURPLE`, `_PINK`, `_WHITE` and
+  `_GREY`, and 0 takes it off again.
+- **Debugging a running mod.** The console line `lua @MOD CODE` runs code inside a running Lua mod, and `menu` prints
+  the menu tree, both through the control pipe. The MCP server in `tools/mcp.py` gets a `menu` tool and a `mod`
+  argument for `lua`.
+- **ViceHook.log is written on a thread of its own.** A plugin or Lua mod that logs a lot no longer holds up the
+  game's frame while the disk catches up. A crash report still writes out every line that was waiting.
+- **Fixed: `giveItem` with a count other than 2 sent the game a request it doesn't take.** The count now goes where
+  the game reads it, with "exactly this amount".
+- **The mod list:** `install.bat -ListMods` shows the mods on
+  [projects.ethanaldrich.net/vicehook/mods/](https://projects.ethanaldrich.net/vicehook/mods/), and
+  `install.bat -FromList <id>` installs one. It downloads the author's own GitHub release and refuses it unless its size
+  and SHA-256 are the ones the list approved. A plain `.asi` zip goes in by the entry's copy rules, and
+  `-RemoveMod <id>` takes it out again. The list links only; it hosts no files.
+- **VISE's Luau scripts run on ViceHook.** The new `ViceLuau.asi` runs the `.luau` scripts written for VISE,
+  unchanged, from `scripts\`: each in its own Luau VM with the `vise` functions, reloaded when you save one. All 51 of
+  VISE 0.8.0's example scripts load. What isn't there yet answers "not in ViceHook yet" ([docs/luau.md](docs/luau.md)).
+- **Any UI picture of the game.** `createTexture("game-picture:<name>")` loads a picture from the game's UI texture
+  store by its name (or `game-picture:#<key>` by its key), at its own size and with its transparency. A plugin draws
+  it with `drawImage` and frees it with `releaseTexture`. Phone wallpapers, icons and vehicle pictures all work this
+  way, except pictures stored with one compression ViceHook can't read yet. In a Lua mod it's
+  `vh.texture("game-picture:<name>")`.
+
+## 0.16.0 (2026-12-18)
+
+- **ViceMenu answers `vicehook.menu.tree`** with its pages, their items and values, and the page open now, so a
+  tool on the control pipe can show the whole menu.
+- **Fixed: no game pictures under a larp started away from the game's folder.** larp is started as
+  `larp run "<game folder>\game_scarlett_master.exe"`, and ViceHook didn't look there for the game's picture store. It
+  now checks the folders named on the layer's command line too.
+- **Fixed: Mods > Install from a zip did nothing under Wine and Proton.** It used Windows' `tar.exe`, which they don't
+  have. ViceMenu now reads the zip itself (stored or deflated, each file's CRC-32 checked), and uses `tar.exe` only for
+  a zip it can't read (#78).
+- **Fixed: the self-test's cash check failed on a wallet already at $20,000,** the most the cash cheat tops it up to.
+  It now takes the wallet down to $10,000 first (#78).
+- **`moneyGet` reads the stash and the bank the way the game totals them**, from the accounts' cash, not the stats
+  the game keeps of them. Those stats often lag behind.
+- **Fixed: ViceHook sometimes stayed off under larp-more-better** with "PLAYER_PED_ID, GET_FRAME_COUNT or
+  GET_ID_OF_THIS_THREAD missing". The layer can finish a few native handlers after the game is mapped. ViceHook now
+  scans again for up to 30 s before it gives up (#75).
+- **Teleports to the waypoint and to landmarks hold you on the ground until it loads.** In one test the player
+  was put on the ground and then fell through it, 138 m down.
+- **Removed from ViceMenu: rounds for the weapon in hand, and "Who plays it" on Animations.** Neither worked in the
+  game: the ammo kind never changed, and a clip didn't start on the nearest person. Clips play on you.
+- **Text labels from plugins.** `textLabelSet` changes the text the game shows for a label, its own labels included,
+  with no file rebuilt, and can change it again while it shows. `textLabelClear` gives the game's text back and
+  `textLabelGet` reads what the game would show. A plugin's labels go when it reloads.
+- **Mod packages with loose files.** A package's `data/` can be plain files in `data/<mount>/<path>`, with no
+  `vicerpf-mod.json`. `install.bat -Mod` copies them to `loose\<id>` in the mods folder, where vicerpf's mod loader
+  reads them in place of the game's, and `-RemoveMod` takes them out again. Nothing is rebuilt.
+- **Lua mods without ViceMenu.** The zip has a new `ViceLua.asi` that runs the Lua mods in `scripts\` on its own, so
+  they work with Kerosene or with no menu at all. When ViceMenu is loaded it stands aside and ViceMenu runs them as
+  before, so a mod never runs twice. Without ViceMenu a mod's pages and `vh.ask_text` don't show, and the mods you
+  switched off in ViceMenu stay off ([docs/lua-api.md](docs/lua-api.md#without-vicemenu)).
+- **More for Lua mods:** clips from the game's animation dictionaries (`vh.anim`), fonts from files or Windows
+  (`vh.font`), pictures from pixels (`vh.pixels`), a clip box for drawing (`vh.draw.clip`) and box outlines, the
+  game's text labels (`vh.text_label`), a choice of up to four buttons on the HUD (`vh.hud.choices`, and
+  `hudPromptFor` for plugins), `vh.on_unload` before a reload, moving a sound placed in the world
+  (`vh.audio.move`, and `audioMove` for plugins), the story's missions (`vh.missions`), the pad's kind, the window's
+  size, and a few smaller ones: `vh.store.keys` and `clear`, `vh.cancel_all`, `vh.mem_string`, `vh.native_id`,
+  `vh.imports`, `vh.platform`, `vh.stats`. Widgets get a separator, two on a row, and colours of your own. All in
+  [docs/lua-api.md](docs/lua-api.md).
+- **An MCP server for the running game:** `tools/mcp.py` lets an MCP client (Claude Code, an editor) run console lines,
+  natives and Lua, read `ViceHook.log`, take pictures, reload plugins and run self-test parts, all through the
+  control pipe. See docs/CONSOLE.md.
+- **New console lines** `where` (the mods folder and the log's path), `log [N] [TEXT]` (the log's last lines) and
+  `lua CODE` (run Lua in the game's Lua host).
+
+## 0.15.0 (2026-12-18)
+
+- **Kerosene is the default menu in the installer.** `install.bat` asks: Kerosene (Enter), ViceMenu or none.
+  `-Menu Kerosene|ViceMenu|None` picks without asking. Kerosene comes from its latest release on GitHub, checked
+  against the release's SHA256SUMS file. Only `Kerosene.asi` and the `Kerosene` folder are copied. If the download
+  or the check fails, ViceMenu is installed instead. A folder that has ViceMenu keeps it on an update. Kerosene
+  doesn't run Lua mods, so pick ViceMenu for those.
+- **The installer leaves VISE's own ViceHook.dll alone.** A mods folder with VISE's `ViceHook.dll` is kept as it is
+  unless you give `-Replace`. VISE installed next to a layer's program is named and left as it is.
+- **ViceHook's self-test runs without ViceMenu.** Its checks of ViceHook's own exports moved out of ViceMenu into a
+  test plugin, `ViceHookTest.asi`, built with the repo and never in the zip. ViceMenu's self-test keeps its own checks
+  (Lua mods, Garage, pages, keys). See docs/BUILDING.md.
+- **Checks in a running game:** `tools/live.py` reloads a test plugin through the control pipe and runs one of its
+  parts, so a changed plugin is checked in the game in seconds, with no restart between checks. See docs/CONSOLE.md.
+- **Fixed: native calls through the control pipe** were refused ("called outside a script fiber"). The pipe's lines now
+  run in the console's script, the console open or closed, so `GET_ENTITY_COORDS me false` sent through the pipe
+  answers with the coordinates.
+- **An API reference on the site:** a page for each export and each Lua `vh` function, made from the SDK's header and
+  the Lua stubs by `tools/apidocs.py`, and the Lua cookbook as a page. CI fails when one has no page. A link such as
+  `natives.html#ENTITY::GET_ENTITY_COORDS` now shows just that native.
+- **Pictures from memory:** `createTextureFromPixels` makes a texture from pixels a plugin has in memory, with no file,
+  and `setTexturePixels` gives it new ones, drawn from the next frame. By ACDevkit (#79).
+- **Animation clips:** Animations > Clips plays 37,525 of the game's animations one by one, in six groups
+  (dances, gestures, faces, club, sports, scenario loops). They loop until you stop them.
+- **Fixed: no PlayStation pad under larp builds without SDL.** LarpCity's larp reads the DualSense through Windows' HID
+  driver, so ViceHook, which listened to XInput and SDL only, saw no pad there: ViceMenu didn't open with RB + d-pad
+  right and Lua widgets got no pad. ViceHook now also reads DualSense, DualSense Edge and DualShock 4 pads from their HID
+  reports, over USB or Bluetooth.
+- **Fonts from files, and any installed font.** `createFont` makes a font for `drawTextFont` from a `.ttf`, `.otf` or
+  `.ttc` file, or from a family installed in Windows by its name, at any weight and italic; nothing is installed, and
+  the file's font is the game's alone. `getTextWidthFont` measures text in it. On the software path (Wine) too.
+  By ACDevkit (#82).
+- **Animated GIFs.** A GIF of several frames plays when drawn, as browsers play it: each frame drawn over the last
+  with the file's delays, disposal and loop count. A new frame repaints only the picture's own box. `getImageInfo`
+  gives a picture's size, frame count and length; `drawImageFrame` draws one frame, for plugins that play it on their
+  own clock. Checked in `overlaytest` on both paint paths, and in the new `animtest`. By ACDevkit (#82).
+- **Fixed: the mouse did nothing in ViceMenu under larp's keyboard and mouse controls.** larp hides the cursor and
+  pins it to the window's centre for its camera. While the menu is open there, the mouse now moves a pointer the menu
+  draws, and the camera stops until the menu closes. Plugins get the same with `VH_BLOCK_MOUSE_POINTER`.
+- **Fixed: a bodyguard that fell behind** only walked back, and late. More than 8 m behind, it now runs to you.
+- **Fixed: the mouse wheel did nothing on short pages** in ViceMenu. It only scrolled a page longer than the menu.
+  On a page that fits, the wheel now moves the selection a row a notch.
+- **Fixed: a place teleport could leave you in the water** where a place's point lies at the water's edge. When the
+  ground there is under water, you now go to the nearest dry ground within 150 m.
+- **Fixed: two places landed you in the sea:** Corsair Key, area 10 and Abismo Key, neighbourhood 1. Their points
+  are off the shore, so they're out of Places now.
+- **Fixed: an interior high up could drop you to your death** before its floor loaded. Going into an interior now holds
+  you still until it has, and puts you back where you were if there is still no floor.
+- **Fixed: going into a far interior** sometimes gave up before it loaded. It now waits up to 15 s.
+- **Fixed: `install.bat -Mod` with two mods.** The installer's help showed `-Mod a.zip -Mod b.zip`, which stops with an
+  error. `install.bat -Mod a.zip,b.zip` now installs both.
+
+## 0.14.2 (2026-12-17)
+
+The same fixes as the 0.14.1 tag, which has no release: its release build stopped on a stale version in the
+plugin template's NOTICE.md.
+
+- **Fixed: the game stuttered with ViceMenu loaded** (since 0.12.0). ViceMenu subscribes to every event for its Lua
+  mods, and ViceHook then checked for a mission twice a second by searching the game's script heaps, which takes 100
+  to 300 ms on a long session. The check now runs only while a plugin or Lua mod listens for `mission_started` or
+  `mission_ended`, and then at most 5% of the time.
+  Thanks to the three players who sent their logs.
+- **Drawing in the game's frame:** with `[overlay] in_frame=1`, ViceHook now hooks the game's frames once its hooks
+  are ready, and draws there whichever window is in front.
+
+## 0.14.0 (2026-12-17)
+
+- **Drawing in the game's frame.** With `[overlay] in_frame=1` in `ViceHook.ini` the overlay is drawn into the game's
+  own picture, so a game capture records the menu. Plugins draw there with Direct3D 12 through `presentRegister`,
+  which hands them an open command list each frame.
+
+- **The game's HUD.** `hudObjective` writes the game's own objective line (never over one of the game's), and
+  `hudHint` shows the game's hint box with your words, `hudSubtitle` a subtitle line, `hudNotice`
+  a tip or a toast, and `hudPrompt` a button prompt with your label.
+  Lua mods get them as `vh.hud`.
+- **Map markers:** `mapMarkerSprite`, `mapMarkerColour` and `mapMarkerScale` change a marker's icon, colour and size,
+  and `mapMarkerInfo` reads back what the game holds for it.
+- **The world.** `worldGetAll` lists every ped, vehicle, object and pickup the game has now, from its own lists.
+- **Helpers for menus.** `giveItem` gives any inventory item with a count. `outfitSave` and `outfitApply` save what
+  a ped wears and put it on any ped, and `spawnPedOutfit` makes a ped in it. `timecycleSet` and `timecycleClear` put
+  the game's time-cycle modifiers on and off, `moneyGet` reads the wallet, the stash and both bank accounts, and `moneyAdd` pays money into the wallet
+  or takes it out, or deposits it into the stash, the way the game does.
+- **Sound.** Plugins play a WAV or MP3 with `audioPlay`, or at a place in the world with `audioPlayAt`, quieter with
+  distance from the camera, and `audioStop` and `audioVolume` it. Lua mods get the same as `vh.audio.play`, `play_at`,
+  `stop` and `volume`, for files in the mod's folder ([docs/lua-api.md](docs/lua-api.md#sound)).
 - **Other launchers' packages:** `install.bat -Mod` takes Keystone's `mod.json` and VISE's `mods.json` packages for
   their plugins, and says why when it can't run one (a Luau mod, a Keystone script or framework).
 - **Loader under four more names:** the loader zip has `other-names\` with `version.dll`, `winmm.dll`, `dinput8.dll`
@@ -16,7 +796,7 @@
   host.
 - **Fix:** a native that faulted while holding the game's natives lock left it held, and the game hung on its next
   native. ViceHook now gives back what that native took.
-- **ViceMenu: places.** Teleport > Places has 3,334 places from the map's shapes: its own 1,144 regions (96 named
+- **ViceMenu: places.** Teleport > Places has 3,278 places from the map's shapes: its own regions with ground to stand on (1,088, 94 named
   from the game's text, the rest by the region they lie in) and 2,190 activity spots in 15 kinds (stunt jumps, shops,
   gas stations, photo spots ...), plus Nearest places, Back to where I was, Go to coordinates, and
   the game's own interiors (about 2,590), read from the game and named from the game's files.
@@ -30,6 +810,10 @@
   anim scenes they play, from the game's scenario files.
 - **ViceMenu: loadouts.** Weapons > Loadouts saves the weapons you have (up to 20 loadouts) and gives them back, with
   four presets.
+- **ViceMenu: pictures from your own game.** `tools/previews.py` draws a picture of every prop and of each vehicle
+  the game has none for, from your copy of the game's models (vicerpf and Blender), into `VicePreviews`. The menu
+  shows them beside the row.
+- **ViceMenu: siren stages.** Vehicle > Siren turns a car's siren off, to lights only, or to lights and sound.
 - **ViceMenu: every object.** Spawn > Props has every model under the game's props and vegetation: 26,566 (was about
   13,500), with prefabs, plants, rocks, the props in the two packs the story loads, and the flat cards the game draws for plants far away.
 - **ViceMenu: bodyguards.** Spawn > Bodyguards makes or recruits up to 7, with follow, stay, attack and dismiss.

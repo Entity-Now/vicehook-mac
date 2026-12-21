@@ -46,6 +46,8 @@ function New-Tree([hashtable]$put = @{}) {
 function Invoke-Install([string]$r, [string[]]$more = @(), [string]$ps1 = "$repo\installer\install.ps1", [string]$larpModsDir, [string]$victoryHome) {
     if (-not $larpModsDir) { $larpModsDir = "$r\none" }
     if (-not $victoryHome) { $victoryHome = "$r\none" }
+    # Kerosene, the default menu, from no release unless a run gives one: never from GitHub, so ViceMenu as its fallback
+    if ($more -notcontains '-Menu' -and $more -notcontains '-KeroseneUrl') { $more += '-KeroseneUrl', ([Uri]"$t\no-kerosene.json").AbsoluteUri }
     # -Loader and -RemoveLoader refuse the options that find folders, so those runs give only -LocalAppData
     if ($more -contains '-Loader' -or $more -contains '-RemoveLoader') {
         $script:out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -LocalAppData "$r\LocalAppData" @more)
@@ -173,9 +175,12 @@ $r = New-Tree @{ $vh = "$t\fork035.dll" }
 Invoke-Install $r
 Assert-Run "the fork's 0.3.5: named as the fork" 0 "^  ViceHook\.dll +replaced: it was a build of ACDevkit's fork \(ViceHook 0\.3\.5\)"
 
+# VISE's own ViceHook.dll is left as it is (surpass.md: "When VISE is already installed"), unless -Replace
 $r = New-Tree @{ $vh = $vise }  # 0.6.0, a version ViceHook was released as: VISE's exports come first
 Invoke-Install $r
-Assert-Run "VISE's shim: replaced" 0 "^  ViceHook\.dll +replaced: it was VISE's compatibility shim, left by a mod you removed\?; backup: "
+Assert-Run "VISE's ViceHook.dll: kept as it is" 1 "^  Kept as it is: the ViceHook\.dll here is VISE's own" ((Get-Hash "$r\$vh") -eq (Get-Hash $vise))
+Invoke-Install $r @('-Replace')
+Assert-Run "VISE's ViceHook.dll: -Replace replaces it" 0 "^  ViceHook\.dll +replaced: it was VISE's own ViceHook, left by a mod you removed\?; backup: "
 
 $r = New-Tree @{ $vh = $lean; "$mods\ZombieMode.asi" = $dummy }
 Invoke-Install $r
@@ -435,6 +440,54 @@ $bad = New-Zip "$t\carries-vicehook.zip" @{ 'vicemod.json' = $manifest; 'asi/Vic
 Invoke-Install $r (@('-Mod', $bad) + $pkg)
 Assert-Run 'a package carrying ViceHook.dll: refused' 1 'a package never carries ViceHook\.dll' (-not (Test-Path "$r\$mods\ViceHook.dll"))
 
+# The same mod with loose data (data/<mount>/<path>, no vicerpf-mod.json): copied to loose\<id>, where vicerpf_mods.dll
+# reads it in place of the game's files. No vicerpf, no game folder, nothing rebuilt.
+$looseZip = New-Zip "$t\demo-loose.zip" @{
+    'vicemod.json' = $manifest; 'asi/Demo.asi' = 'the demo plugin'
+    'data/common/data/version.txt' = 'changed'; 'data/g/common.rpf' = 'a whole archive'
+}
+$r = New-Tree
+Remove-Item -LiteralPath "$t\vicerpf\calls.txt" -ErrorAction SilentlyContinue
+$env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"  # no vicerpf on it
+try { Invoke-Install $r @('-Mod', $looseZip, '-NoPrompt', '-GameProcess', 'no-such-game') } finally { $env:PATH = $path }
+$rec = if (Test-Path "$r\$mods\ViceHook-mods\demo.json") { [IO.File]::ReadAllText("$r\$mods\ViceHook-mods\demo.json") | ConvertFrom-Json }
+Assert-Run 'the same mod with loose data: into loose\demo, no vicerpf asked, each file recorded' 0 '^  loose\\demo +added, 2 files read in place of the game''s$' `
+    ([IO.File]::ReadAllText("$r\$mods\loose\demo\common\data\version.txt") -eq 'changed' -and
+     [IO.File]::ReadAllText("$r\$mods\loose\demo\g\common.rpf") -eq 'a whole archive' -and (Test-Path "$r\$mods\Demo.asi") -and
+     -not (Test-Path "$t\vicerpf\calls.txt") -and @($rec.loose).Count -eq 2 -and @($rec.loose)[0].sha256 -match '^[0-9A-F]{64}$')
+Assert-Run 'loose data with no vicerpf_mods.dll there: the installer says the loader is needed' 0 'loose files need vicerpf''s mod loader, 0\.2\.0 or newer' $true
+
+$looseV2 = New-Zip "$t\demo-loose-2.zip" @{
+    'vicemod.json' = $manifest.Replace('1.0.0', '2.0.0'); 'data/common/data/version.txt' = 'changed again'
+}
+Invoke-Install $r @('-Mod', $looseV2, '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'loose data updated: the new file in, the one the new version dropped taken out' 0 '^  loose\\demo +updated, 1 files read in place of the game''s$' `
+    ([IO.File]::ReadAllText("$r\$mods\loose\demo\common\data\version.txt") -eq 'changed again' -and
+     -not (Test-Path "$r\$mods\loose\demo\g"))
+
+[IO.File]::WriteAllText("$r\$mods\loose\demo\common\data\version.txt", 'edited by the player')
+Invoke-Install $r @('-RemoveMod', 'demo', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'loose data removed: a file changed since is kept, the record goes' 0 '^  loose\\demo +1 changed since the package put them there: kept$' `
+    ((Test-Path "$r\$mods\loose\demo\common\data\version.txt") -and -not (Test-Path "$r\$mods\ViceHook-mods\demo.json"))
+Remove-Item -LiteralPath "$r\$mods\loose\demo\common\data\version.txt"
+Invoke-Install $r @('-Mod', $looseV2, '-NoPrompt', '-GameProcess', 'no-such-game')
+Invoke-Install $r @('-RemoveMod', 'demo', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'loose data removed: its files and empty folders go, the loose folder stays' 0 '^  loose\\demo +1 files removed$' `
+    (-not (Test-Path "$r\$mods\loose\demo") -and (Test-Path "$r\$mods\loose"))
+
+$r = New-Tree
+$up = New-Zip "$t\loose-up.zip" @{ 'vicemod.json' = $manifest; 'data/common/../../../evil.txt' = 'out of its folder' }
+Invoke-Install $r @('-Mod', $up, '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'a package with .. in a data/ path: refused, nothing written' 1 'has a path that leaves its folder: refused' `
+    (-not (Test-Path "$r\evil.txt") -and -not (Test-Path "$r\$mods\loose"))
+$colon = New-Zip "$t\loose-colon.zip" @{ 'vicemod.json' = $manifest; 'data/common/c:x.txt' = 'a drive in the name' }
+Invoke-Install $r @('-Mod', $colon, '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'a package with a colon in a data/ path: refused' 1 'has a path that leaves its folder: refused' (-not (Test-Path "$r\$mods\loose"))
+$noMount = New-Zip "$t\loose-nomount.zip" @{ 'vicemod.json' = $manifest; 'data/version.txt' = 'where to?' }
+Invoke-Install $r @('-Mod', $noMount, '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'loose data not under a mount, no vicerpf-mod.json: refused' 1 'data/version\.txt is not under data/<mount>/ \(common, platform, update or g\), and data/ has no vicerpf-mod\.json' `
+    (-not (Test-Path "$r\$mods\loose"))
+
 # tools\vicemod.ps1 makes a package that install.bat takes
 $src = "$t\packsrc"
 New-Item -ItemType Directory -Force -Path "$src\lua\lib", "$src\data" | Out-Null
@@ -488,9 +541,73 @@ $viseJson = '{"schema": "vise.mod_package.v1", "id": "car-shop", "name": "Car Sh
 $r = New-Tree
 Invoke-Install $r (@('-Mod', (New-Zip "$t\vise.zip" @{ 'mods.json' = $viseJson; 'plugins/CarShop.asi' = 'the shop plugin' })) + $pkg)
 Assert-Run "VISE mods.json: a plugin goes into the mods folder" 0 '^  CarShop\.asi +added' (Test-Path "$r\$mods\CarShop.asi")
+# A Luau mod in mods.json: its scripts/*.luau and scripts/lib/*.luau go into scripts\ for ViceLuau, and -RemoveMod
+# takes them out; a .luau file outside scripts/ is refused
+$luauJson = $viseJson.Replace('"plugin"', '"luau"').Replace('["plugins/CarShop.asi"]', '["scripts/shop.luau", "scripts/lib/shop_math.luau"]')
 $r = New-Tree
-Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-luau.zip" @{ 'mods.json' = $viseJson.Replace('"plugin"', '"luau"').Replace('plugins/CarShop.asi', 'scripts/shop.luau'); 'scripts/shop.luau' = 'x' })) + $pkg)
-Assert-Run "VISE mods.json: a Luau mod is refused (it needs VISE's Luau runtime)" 1 "is a Luau mod, which needs VISE's Luau runtime" (-not (Test-Path "$r\$mods\scripts"))
+Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-luau.zip" @{ 'mods.json' = $luauJson; 'scripts/shop.luau' = 'vise.log("shop")'; 'scripts/lib/shop_math.luau' = 'return {}'; 'README.md' = 'about' })) + $pkg)
+Assert-Run 'VISE mods.json: a Luau mod goes into scripts\ for ViceLuau' 0 '^  scripts +2 of 2 files written' `
+    ((Test-Path "$r\$mods\scripts\shop.luau") -and (Test-Path "$r\$mods\scripts\lib\shop_math.luau") -and (Test-Path "$r\$mods\ViceHook-mods\car-shop.json"))
+Invoke-Install $r @('-RemoveMod', 'car-shop', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'VISE mods.json: -RemoveMod takes the Luau mod out' 0 '.' (-not (Test-Path "$r\$mods\scripts\shop.luau") -and -not (Test-Path "$r\$mods\scripts\lib\shop_math.luau"))
+$r = New-Tree
+Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-luau-out.zip" @{ 'mods.json' = $luauJson.Replace('scripts/shop.luau', 'shop.luau'); 'shop.luau' = 'x'; 'scripts/lib/shop_math.luau' = 'y' })) + $pkg)
+Assert-Run 'VISE mods.json: a .luau file outside scripts/ is refused' 1 'shop\.luau is not a scripts/<name>\.luau or scripts/lib/<name>\.luau' (-not (Test-Path "$r\$mods\scripts"))
+
+# VISE's one-folder package (vise.mod.json, docs/modding-guide.md): a made-up one. The folder goes to packages\<id>\
+# for ViceLuau, its listed .asi into the mods folder, its .so stays out; -RemoveMod takes it all out. An id that isn't
+# the folder's name and a plugin named like one of VISE's bridges are refused
+$oneJson = '{"schema": "vise.mod.v1", "id": "vise_trailer", "name": "Trailer", "version": "0.4.4", "entry": "scripts/main.luau", "plugins": ["plugins/trailer-cash.asi", "plugins/libtrailer-cash.so"], "load_order": 0}'
+$oneFiles = @{ 'vise_trailer/vise.mod.json' = $oneJson; 'vise_trailer/scripts/main.luau' = 'local c = require("@/core")'
+    'vise_trailer/scripts/lib/core.luau' = 'return {}'; 'vise_trailer/assets/logo.png' = 'png'; 'vise_trailer/plugins/trailer-cash.asi' = 'the cash plugin'
+    'vise_trailer/plugins/libtrailer-cash.so' = 'for Linux' }
+$r = New-Tree; $pk = "$r\$mods\packages\vise_trailer"
+Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-folder.zip" $oneFiles)) + $pkg)
+Assert-Run 'vise.mod.json: the package goes to packages\<id>\, its .asi into the mods folder' 0 '^  trailer-cash\.asi +added' `
+    ((Test-Path "$r\$mods\trailer-cash.asi") -and (Test-Path "$pk\vise.mod.json") -and (Test-Path "$pk\scripts\main.luau") -and
+     (Test-Path "$pk\scripts\lib\core.luau") -and (Test-Path "$pk\assets\logo.png") -and -not (Test-Path "$pk\plugins") -and
+     (Test-Path "$r\$mods\ViceHook-mods\vise_trailer.json"))
+Invoke-Install $r @('-RemoveMod', 'vise_trailer', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'vise.mod.json: -RemoveMod takes the package and its plugin out' 0 '.' `
+    (-not (Test-Path "$r\$mods\trailer-cash.asi") -and -not (Test-Path "$pk\scripts\main.luau") -and -not (Test-Path "$pk\vise.mod.json"))
+$r = New-Tree
+$wrong = @{}; foreach ($k in $oneFiles.Keys) { $wrong[$k.Replace('vise_trailer/', 'other_name/')] = $oneFiles[$k] }
+Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-folder-wrong.zip" $wrong)) + $pkg)
+Assert-Run "vise.mod.json: an id that isn't the folder's name is refused" 1 "the folder is other_name and vise\.mod\.json's id is vise_trailer" (-not (Test-Path "$r\$mods\packages"))
+$r = New-Tree
+$bridge = @{}; foreach ($k in $oneFiles.Keys) { $bridge[$k.Replace('trailer-cash', 'vise-menu')] = $oneFiles[$k].Replace('trailer-cash', 'vise-menu') }
+Invoke-Install $r (@('-Mod', (New-Zip "$t\vise-folder-bridge.zip" $bridge)) + $pkg)
+Assert-Run "vise.mod.json: a plugin named like a VISE bridge is refused" 1 "has the name of one of VISE's own bridges" (-not (Test-Path "$r\$mods\vise-menu.asi"))
+
+# VISE's .vmod (vise.vmod.v1): a made-up package. Its plugins/ goes in once every file's SHA-256 is the listed one; a
+# Luau script, a wrong hash, and Nerr's .vmod (same name, no vmod.json of VISE's) are refused
+function Get-TextSha([string]$text) { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLower() }
+function New-Vmod([string]$path, [hashtable]$payload, [hashtable]$hashes = @{}) {
+    $files = [ordered]@{}
+    foreach ($k in $payload.Keys) { $files[$k] = if ($hashes[$k]) { $hashes[$k] } else { Get-TextSha $payload[$k] } }
+    $doc = [ordered]@{ schema = 'vise.vmod.v1'; id = 'night-taxi'; name = 'Night Taxi'; version = '1.2.0'; author = 'someone'; min_vise_version = '0.8.0'; depends = @(); files = $files }
+    $entries = @{ 'vmod.json' = ($doc | ConvertTo-Json -Depth 3) }
+    foreach ($k in $payload.Keys) { $entries[$k] = $payload[$k] }
+    New-Zip $path $entries
+}
+$r = New-Tree
+Invoke-Install $r (@('-Mod', (New-Vmod "$t\taxi.vmod" @{ 'plugins/NightTaxi.asi' = 'the taxi plugin' })) + $pkg)
+Assert-Run "VISE .vmod: its plugin goes into the mods folder" 0 '^  NightTaxi\.asi +added' `
+    ((Test-Path "$r\$mods\NightTaxi.asi") -and (Test-Path "$r\$mods\ViceHook-mods\night-taxi.json"))
+Invoke-Install $r @('-RemoveMod', 'night-taxi', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run "VISE .vmod: -RemoveMod takes it out" 0 '^  NightTaxi\.asi +removed' (-not (Test-Path "$r\$mods\NightTaxi.asi"))
+$r = New-Tree
+Invoke-Install $r (@('-Mod', (New-Vmod "$t\taxi-hash.vmod" @{ 'plugins/NightTaxi.asi' = 'the taxi plugin' } @{ 'plugins/NightTaxi.asi' = '0' * 64 })) + $pkg)
+Assert-Run "VISE .vmod: a file whose SHA-256 isn't the listed one is refused" 1 "NightTaxi\.asi's SHA-256 is not the one vmod\.json gives" (-not (Test-Path "$r\$mods\NightTaxi.asi"))
+$r = New-Tree
+Invoke-Install $r (@('-Mod', (New-Vmod "$t\taxi-luau.vmod" @{ 'plugins/NightTaxi.asi' = 'x'; 'scripts/night-taxi/main.luau' = 'print(1)' })) + $pkg)
+Assert-Run "VISE .vmod: a Luau script is refused, with why" 1 "is a Luau script, which needs VISE's Luau runtime" (-not (Test-Path "$r\$mods\NightTaxi.asi"))
+$r = New-Tree
+Invoke-Install $r (@('-Mod', (New-Zip "$t\nerr.vmod" @{ 'manifest.json' = '{"name": "Nerr mod"}'; 'mod.asi' = 'x' })) + $pkg)
+Assert-Run "Nerr's .vmod (no VISE vmod.json): refused" 1 "is a \.vmod that isn't VISE's" (-not (Test-Path "$r\$mods\mod.asi"))
+[IO.File]::WriteAllText("$t\nerr2.vmod", 'not a zip at all')
+Invoke-Install $r (@('-Mod', "$t\nerr2.vmod") + $pkg)
+Assert-Run "Nerr's .vmod that isn't a zip: refused" 1 "is a \.vmod that isn't VISE's"
 
 # G1: what an install placed is recorded; -Doctor, -Toggle, -Uninstall read it; a failed step puts the others back;
 # -Update checks the download's SHA-256 first.
@@ -513,6 +630,18 @@ Assert-Run '-Toggle: ViceMenu.asi turned off' 0 '^  ViceMenu\.asi +turned off \(
     ((Test-Path "$r\$vm.off") -and -not (Test-Path "$r\$vm"))
 Invoke-Install $r @('-Doctor')
 Assert-Run '-Doctor: a turned-off ViceMenu.asi is said, not a problem' 0 '^  ok +ViceMenu\.asi +turned off$'
+# B33: a plugin's manifest. One asks for an export ViceHook hasn't, a newer ViceHook and a tool that isn't there; one
+# asks only for what is there; a manifest with no .asi beside it is skipped.
+Put $dummy "$r\$mods\Needs.asi"
+[IO.File]::WriteAllText("$r\$mods\Needs.manifest.ini", "[plugin]`r`nmin_vicehook = 99.0.0`r`nexports = scriptRegister, noSuchExport`r`ntools = no-such-tool.exe`r`n")
+Put $dummy "$r\$mods\Fine.asi"
+[IO.File]::WriteAllText("$r\$mods\Fine.manifest.ini", "[plugin]`r`nmin_vicehook = 0.1.0`r`nexports = scriptRegister`r`n")
+[IO.File]::WriteAllText("$r\$mods\Alone.manifest.ini", "[plugin]`r`nexports = noSuchExport`r`n")
+Invoke-Install $r @('-Doctor')
+Assert-Run '-Doctor: a plugin whose manifest needs a missing export, a newer ViceHook and a missing tool is a problem, with each reason' 1 `
+    "^  PROBLEM Needs\.asi +won't load: it needs ViceHook 99\.0\.0 or newer \(this is [0-9.]+\); it needs the export noSuchExport, which this ViceHook doesn't have; it needs no-such-tool\.exe, which isn't here" `
+    ((@($script:out -match '^  ok +Fine\.asi +has what its manifest needs$').Count -eq 1) -and -not ($script:out -match 'Alone'))
+Remove-Item -LiteralPath "$r\$mods\Needs.asi", "$r\$mods\Needs.manifest.ini", "$r\$mods\Fine.asi", "$r\$mods\Fine.manifest.ini", "$r\$mods\Alone.manifest.ini"
 Invoke-Install $r @('-Toggle', 'ViceMenu.asi')
 Assert-Run '-Toggle: and back on' 0 '^  ViceMenu\.asi +turned on$' ((Test-Path "$r\$vm") -and -not (Test-Path "$r\$vm.off"))
 Invoke-Install $r @('-Toggle', '..\x.asi')
@@ -565,6 +694,149 @@ Assert-Run 'vicerpf: copied for the game' 0 '^vicerpf copied to .*\(for vicerpf 
 Invoke-Install $r @('-Uninstall')
 Assert-Run 'vicerpf: -Uninstall removes the copy' 0 '^Removed .*ViceHook\\vicerpf$' (-not (Test-Path $home2))
 Remove-Item -LiteralPath "$t\vicerpf" -Recurse -Force
+
+# Other projects in the same layer (D10): VISE and Menyoo DX12 beside the program, GrandTheftMenu and a ScriptHook VI
+# fork in mods\. Installing, checking and uninstalling ViceHook leaves every one of their files as it was.
+$theirs = 'LocalAppData\victory\xinput1_4.dll', 'LocalAppData\victory\vise_core.dll', 'LocalAppData\victory\vise.ini',
+    'LocalAppData\victory\plugins\a.dll', 'LocalAppData\victory\dxgi.dll', 'LocalAppData\victory\MenyooDX12.dll',
+    'LocalAppData\victory\menyooStuff\x.xml', "$mods\GTM_Host.dll", "$mods\GTM\plugins\GTM_PC.asi",
+    "$mods\shvi\shvi_core.dll", "$mods\shvi\plugins\b.asi"
+$put = @{}
+foreach ($f in $theirs) { $put[$f] = $vise }
+$r = New-Tree $put
+$same = { -not @($theirs | Where-Object { -not (Test-Path "$r\$_") -or (Get-Hash "$r\$_") -ne (Get-Hash $vise) }).Count }
+# VISE beside the program brings its own ViceHook.dll: a run that can't ask skips the layer, Enter skips it, Y installs
+Invoke-Install $r
+Assert-Run 'VISE beside it, no one to ask: the layer is skipped' 0 '^Skipped .*: VISE is installed there' ((& $same) -and -not (Test-Path "$r\$vh"))
+$env:VICEHOOK_INSTALL_TEST_ANSWER = ' '
+try { Invoke-Install $r } finally { Remove-Item Env:VICEHOOK_INSTALL_TEST_ANSWER }
+Assert-Run 'VISE beside it, Enter: the layer is skipped' 0 '^Skipped .*: VISE is installed there' ((& $same) -and -not (Test-Path "$r\$vh"))
+$env:VICEHOOK_INSTALL_TEST_ANSWER = 'Y'
+try { Invoke-Install $r } finally { Remove-Item Env:VICEHOOK_INSTALL_TEST_ANSWER }
+Assert-Run 'VISE beside it, Y: ViceHook added' 0 '^  ViceHook\.dll +added$' ((& $same) -and (Test-Path "$r\$vh"))
+Assert-Run 'VISE beside it, Y: says VISE plugins may stop' 0 "^Installing ViceHook in .* anyway\. VISE's own ViceHook\.dll loads there too, so VISE's plugins may stop working"
+Invoke-Install $r @('-Doctor')
+Assert-Run 'other projects beside it: -Doctor changes none of their files' $script:code '.' (& $same)
+Invoke-Install $r @('-Uninstall')
+Assert-Run 'other projects beside it: -Uninstall removes only ViceHook' 0 '^  ViceHook\.dll +removed$' ((& $same) -and -not (Test-Path "$r\$vh"))
+
+# Two Lua mods in one run, as install.bat hands them over (-File: a.zip,b.zip is one string)
+$r = New-Tree @{ $vh = "$bin\ViceHook.dll"; $vm = "$bin\ViceMenu.asi" }
+$one = New-Zip "$t\one.zip" @{ 'scripts/one/main.lua' = 'vh.log("one")' }
+$two = New-Zip "$t\two.zip" @{ 'scripts/two/main.lua' = 'vh.log("two")' }
+Invoke-Install $r @('-Mod', "$one,$two", '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'two Lua mods in one run (-Mod a.zip,b.zip through install.bat): both installed' 0 '.' `
+    ((Test-Path "$r\$mods\scripts\one\main.lua") -and (Test-Path "$r\$mods\scripts\two\main.lua"))
+
+# K3: Kerosene, the default menu. Fake releases as GitHub's API gives them (here as files): the larp and
+# victory-darner zips with Ashton's ViceHook.dll, loader and SDL3 beside Kerosene's files, and a SHA256SUMS file.
+function New-KeroRelease([string]$name, [hashtable]$extra = @{}, [string]$zipName = 'Kerosene-9.9.9-victory-darner.zip', [switch]$BadHash) {
+    $d = "$t\kero-$name"
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    $entries = @{ 'mods/Kerosene.asi' = 'kerosene plugin'; 'mods/Kerosene/items.txt' = 'items'; 'mods/Kerosene/themes/a.ini' = 'theme'
+                  'mods/ViceHook.dll' = "Ashton's ViceHook"; 'bin/xinput1_4.dll' = 'his loader'; 'sdl3/SDL3.dll' = 'sdl'; 'install.bat' = 'x' }
+    foreach ($k in $extra.Keys) { $entries[$k] = $extra[$k] }
+    $zip = New-Zip "$d\$zipName" $entries
+    $sum = if ($BadHash) { '0' * 64 } else { (Get-Hash $zip).Replace('-', '').ToLower() }
+    [IO.File]::WriteAllText("$d\Kerosene-9.9.9-SHA256SUMS.txt", "$sum  $zipName`n")
+    $rel = @{ tag_name = 'v9.9.9'; prerelease = $false; draft = $false; assets = @(
+        @{ name = $zipName; browser_download_url = ([Uri]$zip).AbsoluteUri },
+        @{ name = 'Kerosene-9.9.9-SHA256SUMS.txt'; browser_download_url = ([Uri]"$d\Kerosene-9.9.9-SHA256SUMS.txt").AbsoluteUri }) }
+    [IO.File]::WriteAllText("$d\release.json", ($rel | ConvertTo-Json -Depth 4))
+    ([Uri]"$d\release.json").AbsoluteUri
+}
+$kOnly = { param($r) (Test-Path "$r\$mods\Kerosene.asi") -and (Test-Path "$r\$mods\Kerosene\themes\a.ini") -and (Get-Hash "$r\$vh") -eq $mine -and
+    -not (Test-Path "$r\$vm") -and -not (Test-Path "$r\$mods\xinput1_4.dll") -and -not (Test-Path "$r\$mods\SDL3.dll") -and -not (Test-Path "$r\$mods\sdl3") }
+$noK = { param($r) (Test-Path "$r\$vm") -and -not (Test-Path "$r\$mods\Kerosene.asi") -and -not (Test-Path "$r\$mods\Kerosene") }
+$good = New-KeroRelease 'good'
+$r = New-Tree
+Invoke-Install $r @('-KeroseneUrl', $good, '-NoPrompt')
+Assert-Run 'Kerosene: the default, checked, only Kerosene.asi and its folder copied' 0 '^Kerosene v9\.9\.9 from github\.com/ACDevkit/Kerosene \(Kerosene-9\.9\.9-victory-darner\.zip, SHA-256 checked\)$' (& $kOnly $r)
+Assert-Run 'Kerosene: recorded for -Uninstall' 0 '.' ((Get-Content -Raw "$r\$mods\ViceHook-installed.json") -match '"kerosene":\s+"9\.9\.9"')
+Invoke-Install $r @('-KeroseneUrl', $good, '-Doctor')
+Assert-Run 'Kerosene: -Doctor names it' 0 '^  ok +Kerosene\.asi +Kerosene v9\.9\.9 \(install\.bat put it here\)$'
+Invoke-Install $r @('-Uninstall')
+Assert-Run 'Kerosene: -Uninstall removes it and its folder' 0 '^  Kerosene\.asi +removed$' (-not (Test-Path "$r\$mods\Kerosene.asi") -and -not (Test-Path "$r\$mods\Kerosene"))
+$fallbacks = [ordered]@{
+    'bad hash' = New-KeroRelease 'bad' -BadHash
+    'wrong name' = New-KeroRelease 'name' -zipName 'Kerosene-9.9.9-windows.zip'
+    'a path that leaves its folder' = New-KeroRelease 'trav' @{ 'mods/Kerosene/../../evil.asi' = 'evil' }
+    'offline' = ([Uri]"$t\kero-none\release.json").AbsoluteUri
+}
+foreach ($c in $fallbacks.Keys) {
+    $r = New-Tree
+    Invoke-Install $r @('-KeroseneUrl', $fallbacks[$c], '-NoPrompt')
+    Assert-Run "Kerosene, $c`: ViceMenu installed instead" 0 '^Kerosene was not installed: .*\. ViceMenu is installed instead\.$' `
+        ((& $noK $r) -and -not @(Get-ChildItem -Recurse -LiteralPath $r -Filter evil.asi).Count)
+}
+# A plain update keeps ViceMenu (and Lua mods); -Menu Kerosene turns it off, -Menu ViceMenu back on
+$r = New-Tree @{ $vh = "$bin\ViceHook.dll"; $vm = "$bin\ViceMenu.asi"; "$mods\ViceMenu.ini" = $dummy }
+Invoke-Install $r @('-KeroseneUrl', $good, '-NoPrompt')
+Assert-Run 'Kerosene: an update of a folder with ViceMenu keeps ViceMenu' 0 '^  ViceMenu\.asi +already this version$' (& $noK $r)
+Invoke-Install $r @('-KeroseneUrl', $good, '-Menu', 'Kerosene')
+Assert-Run 'Kerosene: -Menu Kerosene turns ViceMenu off, settings kept' 0 '^  ViceMenu\.asi +turned off \(ViceMenu\.asi\.off\)$' `
+    ((& $kOnly $r) -and (Test-Path "$r\$vm.off") -and (Test-Path "$r\$mods\ViceMenu.ini"))
+Invoke-Install $r @('-KeroseneUrl', $good, '-NoPrompt')
+Assert-Run 'Kerosene: an update of a folder with Kerosene keeps Kerosene' 0 '^  Kerosene +v9\.9\.9, already this version$' (& $kOnly $r)
+Invoke-Install $r @('-Menu', 'ViceMenu')
+Assert-Run 'Kerosene: -Menu ViceMenu turns ViceMenu back on' 0 '^  ViceMenu\.asi +turned on$' ((Test-Path "$r\$vm") -and -not (Test-Path "$r\$vm.off"))
+
+# The mod list (-ListMods, -FromList): a made-up list on this PC naming zips beside it. A Lua mod zip goes in as -Mod
+# would; a plain .asi zip by its entry's copy rules, recorded so -RemoveMod takes it out. A wrong size or SHA-256, a
+# download that isn't a GitHub release file, a copy rule onto ViceHook.dll and an unknown id change nothing.
+$ld = "$t\list"
+New-Item -ItemType Directory -Force -Path $ld | Out-Null
+function Get-FileSha([string]$p) { (Get-Hash $p).Replace('-', '').ToLower() }
+$luaZip = New-Zip "$ld\clock.zip" @{ 'scripts/clock/main.lua' = 'vh.log("clock")' }
+$wheelZip = New-Zip "$ld\wheel.zip" @{ 'README.md' = 'read me'; 'mods/Wheel.asi' = 'the wheel plugin'; 'mods/Wheel/config.ini' = 'size=1'; 'mods/Wheel/art/a.png' = 'png' }
+$badZip = New-Zip "$ld\hook.zip" @{ 'mods/Hook.asi' = 'a plugin'; 'mods/ViceHook.dll' = 'a ViceHook of its own' }
+$slashZip = New-Zip "$ld\morph.zip" @{ 'mods\Morph.asi' = 'a plugin zipped with \ between folders'; 'mods\Morph.png' = 'png' }
+function New-ListEntry([string]$id, [string]$file, $copy = $null, [string]$url = '', [string]$sha = '', [long]$size = 0) {
+    $e = [ordered]@{ id = $id; name = "The $id mod"; author = 'someone'; repo = "someone/$id"; version = '1.0.0'; summary = "what $id does"
+                     url = $(if ($url) { $url } else { Split-Path $file -Leaf }); size = $(if ($size) { $size } else { (Get-Item $file).Length })
+                     sha256 = $(if ($sha) { $sha } else { Get-FileSha $file }) }
+    if ($copy) { $e.copy = $copy }
+    $e
+}
+$listDoc = [ordered]@{ schema = 1; updated = '2026-12-18'; mods = @(
+    (New-ListEntry 'clock' $luaZip),
+    (New-ListEntry 'wheel' $wheelZip @(@{ from = 'mods/Wheel.asi'; to = 'Wheel.asi' }, @{ from = 'mods/Wheel/'; to = 'Wheel/' })),
+    (New-ListEntry 'badhash' $luaZip -sha ('0' * 64)),
+    (New-ListEntry 'faraway' $luaZip -url 'https://example.com/clock.zip'),
+    (New-ListEntry 'hook' $badZip @(@{ from = 'mods/'; to = '' })),
+    (New-ListEntry 'morph' $slashZip @(@{ from = 'mods/Morph.asi'; to = 'Morph.asi' }, @{ from = 'mods/Morph.png'; to = 'Morph.png' }))) }
+$listFile = "$ld\list.json"
+[IO.File]::WriteAllText($listFile, ($listDoc | ConvertTo-Json -Depth 5))
+$lst = @('-ListUrl', $listFile, '-NoPrompt', '-GameProcess', 'no-such-game')
+
+$r = New-Tree
+Invoke-Install $r (@('-ListMods') + $lst)
+Assert-Run 'mod list: -ListMods shows every entry and changes nothing' 0 '^  wheel +The wheel mod 1\.0\.0 by someone: what wheel does$' `
+    (@($script:out -match '^  (clock|wheel|badhash|faraway|hook|morph) ').Count -eq 6 -and -not (Test-Path "$r\$vh"))
+Invoke-Install $r (@('-FromList', 'clock') + $lst)
+Assert-Run 'mod list: a Lua mod zip from the list goes in as -Mod would, size and SHA-256 checked' 0 '^The clock mod 1\.0\.0 by someone, from the mod list: clock\.zip \(size and SHA-256 checked' `
+    ((Test-Path "$r\$mods\scripts\clock\main.lua") -and -not (Test-Path "$r\$vh"))
+Invoke-Install $r (@('-FromList', 'wheel') + $lst)
+Assert-Run 'mod list: a plain .asi zip by its copy rules, the config folder beside it, a record' 0 '^  Wheel\.asi +added \(not checked by ViceHook' `
+    ((Test-Path "$r\$mods\Wheel.asi") -and (Test-Path "$r\$mods\Wheel\config.ini") -and (Test-Path "$r\$mods\Wheel\art\a.png") -and
+     -not (Test-Path "$r\$mods\README.md") -and ([IO.File]::ReadAllText("$r\$mods\ViceHook-mods\wheel.json") -match 'config\.ini'))
+[IO.File]::WriteAllText("$r\$mods\Wheel\config.ini", 'size=2')  # the player's own change: kept
+Invoke-Install $r @('-RemoveMod', 'wheel', '-NoPrompt', '-GameProcess', 'no-such-game')
+Assert-Run 'mod list: -RemoveMod takes the .asi and its files out, keeps a changed file' 0 '^  Wheel +1 file removed, 1 kept \(changed since\)$' `
+    (-not (Test-Path "$r\$mods\Wheel.asi") -and -not (Test-Path "$r\$mods\Wheel\art") -and (Test-Path "$r\$mods\Wheel\config.ini"))
+$r = New-Tree
+Invoke-Install $r (@('-FromList', 'morph') + $lst)
+Assert-Run 'mod list: a zip that has \ between folders (made on Windows) matches its copy rules' 0 '^  Morph\.asi +added' `
+    ((Test-Path "$r\$mods\Morph.asi") -and (Test-Path "$r\$mods\Morph.png"))
+foreach ($c in @(
+    @{ id = 'badhash'; what = 'a download that is not the approved file'; pat = '^badhash: the download is not the file the list approved' },
+    @{ id = 'faraway'; what = 'a download that is not a GitHub release file'; pat = '^faraway: its download is not a GitHub release file' },
+    @{ id = 'hook'; what = 'a copy rule that would put ViceHook.dll in the mods folder'; pat = '^hook: it would put ViceHook\.dll in the mods folder' },
+    @{ id = 'nothere'; what = 'an id the list does not have'; pat = '^nothere is not in the mod list' })) {
+    $r = New-Tree
+    Invoke-Install $r (@('-FromList', $c.id) + $lst)
+    Assert-Run "mod list: $($c.what) is refused, nothing changed" 1 $c.pat (-not (Test-Path "$r\$mods\ViceHook-mods") -and -not (Test-Path "$r\$vh"))
+}
 
 if ($fails) { Write-Host "FAIL: $fails (the trees are in $t)"; exit 1 }
 Remove-Item -LiteralPath $t -Recurse -Force

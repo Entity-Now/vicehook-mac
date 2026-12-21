@@ -34,10 +34,15 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core.h"
 #include "../sdk/inc/main.h"
+
+uint64_t newArrayGuarded(uint32_t length, uint64_t elem);  // defined below, after the phone code that needs it
 
 namespace {
 
@@ -177,6 +182,9 @@ uint64_t scriptThread(uint64_t* tls = nullptr) {
     return th;
 }
 
+uint64_t wrapperOf(uint32_t id);                       // below, with the script access exports
+uint64_t importEntry(uint64_t prog, uint32_t module);  // below
+
 // The shared program, from the thread's root program's imports (24-byte entries: +0 program, +8 name hash).
 uint64_t libProgram(uint64_t thread, bool strict) {
     uint64_t root = q64(thread + 0x20), tab = q64(root + 0x148);
@@ -184,9 +192,12 @@ uint64_t libProgram(uint64_t thread, bool strict) {
     for (uint32_t i = 0; tab && i < n && i < 512; i++)
         if (q32(tab + i * 24ull + 8) == kLib) return q64(tab + i * 24ull);
     if (strict) return 0;
-    // shortcut: the program image has loaded at 0x550000000 in every run so far; checked by its name hash.
-    constexpr uint64_t kUsualBase = 0x550000000ull;
-    return q32(kUsualBase + 0x10) == kLib ? kUsualBase : 0;
+    // The current thread doesn't import it: another running script's root program may (scriptList, wrapperOf)
+    uint32_t ids[64];
+    const int running = scriptList(ids, nullptr, 64);
+    for (int i = 0; i < running && i < 64; i++)
+        if (const uint64_t w = wrapperOf(ids[i]), e = w ? importEntry(q64(w + 0x270), kLib) : 0; e) return q64(e);
+    return 0;
 }
 
 // Program NAME from PROG's imports, if the program found there carries that name hash itself.
@@ -233,16 +244,23 @@ struct Flow {
 };
 
 // fn(address, header) for every 8-byte word of each GC heap's committed read-write regions (the spaces grow in
-// chunks), at most 1 GB in all.
+// chunks), at most 1 GB in all. An allocation both spaces point into is walked once (B41: it was walked twice).
+// fn(address, header, words, left) also gets the region's copy from that word on (LEFT words), to read an object's
+// fields without a read of the game's memory each (B41: the read state search took 0.3 s that way).
 template <typename F>
 void scanHeaps(F&& fn) {
     static std::vector<uint64_t> buf;
     uint64_t budget = 1ull << 30;
+    void* walked = nullptr;
     for (EnginePattern g : {P_OLD_SPACE, P_YOUNG_SPACE}) {
         uint64_t p = q64(reinterpret_cast<uint64_t>(pattern(g).at));  // 0 when not found: the space is skipped
         MEMORY_BASIC_INFORMATION mi;
         if (!p || !VirtualQuery(reinterpret_cast<void*>(p), &mi, sizeof(mi))) continue;
-        void* alloc = mi.AllocationBase;
+        if (mi.AllocationBase == walked) {
+            if (static bool told; !std::exchange(told, true)) vhLog("scanHeaps: both GC spaces are in one allocation (0x%p), walked once", walked);
+            continue;
+        }
+        void* alloc = walked = mi.AllocationBase;
         for (uint64_t q = reinterpret_cast<uint64_t>(alloc);
              VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof(mi)) && mi.AllocationBase == alloc && budget;
              q += mi.RegionSize) {
@@ -251,7 +269,10 @@ void scanHeaps(F&& fn) {
             budget -= n;
             buf.resize(n / 8);
             if (!rd(lo, buf.data(), n)) continue;
-            for (size_t i = 0; i < buf.size(); i++) fn(lo + i * 8, buf[i] & kHeaderMask);
+            if constexpr (std::is_invocable_v<F&, uint64_t, uint64_t, const uint64_t*, size_t>)
+                for (size_t i = 0; i < buf.size(); i++) fn(lo + i * 8, buf[i] & kHeaderMask, buf.data() + i, buf.size() - i);
+            else
+                for (size_t i = 0; i < buf.size(); i++) fn(lo + i * 8, buf[i] & kHeaderMask);
         }
     }
 }
@@ -322,6 +343,7 @@ using NewObjFn = void (*)(uint64_t* out, uint64_t rec);
 // from here, so only the state byte is put back and every later call is refused (g_vmSuspect). A function that did
 // not return (a native changed the state, 0x3DE6E6D) leaves its frame pushed the same way.
 bool g_vmSuspect = false;
+DWORD g_lastFunctionCall = 0;  // scriptFunctionCall's scriptCall result, for the flow's messages
 DWORD scriptCall(uint64_t thread, FnRef* fn, uint32_t argc, const uint64_t* args, uint64_t* ret = nullptr,
                  uint32_t retc = 0) {
     if (g_vmSuspect) return kVmSuspect;
@@ -408,8 +430,14 @@ std::string native(uint64_t id, std::vector<uint64_t> args) {
 std::string call(uint64_t thread, uint64_t prog, uint32_t off, std::vector<uint64_t> args, uint64_t* ret = nullptr,
                  uint32_t retc = 1) {
     vhLog("flow: calling 0x%X in %08X, %zu args", off, q32(prog + 0x10), args.size());
-    FnRef fn{off, 0, prog};
-    DWORD x = scriptCall(thread, &fn, static_cast<uint32_t>(args.size()), args.data(), ret, ret ? retc : 0);
+    DWORD x = 0;
+    if (thread == scriptThread()) {  // the flow's calls go through the export (B19); its result code for the messages
+        scriptFunctionCall(q32(prog + 0x10), off, args.data(), static_cast<int>(args.size()), ret, ret ? static_cast<int>(retc) : 0);
+        x = g_lastFunctionCall;
+    } else {
+        FnRef fn{off, 0, prog};
+        x = scriptCall(thread, &fn, static_cast<uint32_t>(args.size()), args.data(), ret, ret ? retc : 0);
+    }
     vhLog("flow: 0x%X -> %s, result 0x%llX", off, x ? "failed" : "ok", static_cast<unsigned long long>(ret ? *ret : 0));
     if (!x) return "";
     if (x == kVmSuspect) return "refused: an earlier script call faulted, the script thread is suspect (reload the game)";
@@ -779,7 +807,10 @@ bool exportFailed(std::string& last, const char* fn, const std::string& why) {
 // pill and LaunchFocusedApp opens nothing.
 constexpr uint64_t kFieldChanged = 0x635B9DBEC306DF1Dull;
 constexpr uint32_t kSettingsApp = 0xA4FEB6F7;  // joaat("settings")
-constexpr int kMaxPhoneApps = 6;
+// The home screen shows 4 tiles a row and 6 rows and does not scroll: a tile after the 24th is in the list and takes
+// focus but is off the phone's screen (measured in game, the 15th and 16th of 16 added tiles). The game puts 10 of its own.
+constexpr uint32_t kPhoneVisible = 24;
+constexpr int kMaxPhoneApps = 14;  // what fits beside the game's 10; the list's own room is 16, so more tiles get a bigger array
 constexpr uint32_t kPhoneQuiet = 20000;  // notices with a tile added and no list seen before the log says so
 struct PhoneApp { uint32_t id; uint64_t icon; int shown; };
 // A watcher runs on the game thread whose script made the call, beside the script thread: g_phoneMx holds all of the
@@ -793,12 +824,25 @@ bool g_phoneBuilding = false;        // a list not yet ending in SETTINGS was se
 bool g_phoneSaid = false;
 uint32_t g_phoneNotices = 0;         // since the first tile was added, while no list has been seen
 
-struct PhoneList { uint64_t list, data, lastTile, boxType, countCell; uint32_t count, cap, lastId; bool ours; };
+// Reading the phone for plugins (phoneHomeApps, phoneFocusedApp, the phone_select event): the same watcher also keeps the ids
+// of the list it finds, and a second one watches the UI's event poll for the CELLPHONE channel's ITEM_FOCUSED and ITEM_SELECTED.
+constexpr uint64_t kPollEvent = 0x0D8086C86FDC8EFCull;  // the UI's "next event" poll: (channel, &{event, param}) -> got one
+constexpr uint32_t kCellphoneChannel = 0xC44A10D7, kItemFocused = 0x984750E7, kItemSelected = 0xB841988C;
+constexpr int kHomeMax = 64;
+std::atomic<bool> g_phoneRead{false};
+std::atomic<uint32_t> g_homeGen{0};  // changes when the home list is rebuilt or one of its tiles changes
+uint64_t g_homeSig = 0;
+uint32_t g_homeIds[kHomeMax], g_homeFlags[kHomeMax];  // the game's tiles of the list last seen and their flags words, under g_phoneMx
+int g_homeN = 0;
+std::atomic<uint32_t> g_phoneFocus{0}, g_phoneRawFocus{0}, g_phoneSelectOn{0}, g_phoneSelect{0};  // focus: the last home tile; raw: the last item of any screen
+std::atomic<bool> g_phoneSelectNew{false}, g_phoneSelectHome{false};
+
+struct PhoneList { uint64_t list, data, lastTile, boxType, countCell; uint32_t count, cap, lastId; bool ours; uint32_t ids[kHomeMax], flags[kHomeMax]; };
 bool heapPtr(uint64_t v) { return v > 0x10000 && !(v & 7) && !(v >> 47); }
 
 // Whether LIST reads as the app list: every element a box of one type holding a tile of one type.
 bool phoneList(uint64_t list, PhoneList& s) {
-    uint64_t l[3], d[2], box[2], tile[2], tileType = 0;
+    uint64_t l[3], d[2], box[2], tile[4], tileType = 0;
     if (!heapPtr(list) || !rd(list, l, sizeof(l)) || !heapPtr(l[1]) || !rd(l[1], d, sizeof(d))) return false;
     uint32_t count = static_cast<uint32_t>(l[2]), cap = static_cast<uint32_t>(d[1]);
     if (count < 1 || cap > 64 || count > cap) return false;
@@ -810,6 +854,7 @@ bool phoneList(uint64_t list, PhoneList& s) {
         if (i && ((box[0] & kHeaderMask) != s.boxType || (tile[0] & kHeaderMask) != tileType)) return false;
         s.boxType = box[0] & kHeaderMask, tileType = tile[0] & kHeaderMask, s.lastTile = box[1];
         s.lastId = static_cast<uint32_t>(tile[1]);
+        if (i < kHomeMax) s.ids[i] = s.lastId, s.flags[i] = static_cast<uint32_t>(tile[3]);
         for (int a = 0; a < g_phoneAppN; a++) s.ours |= g_phoneApps[a].id == s.lastId;
     }
     return true;
@@ -838,12 +883,36 @@ struct PhonePerf {
     }
 };
 
+// The UI's event poll: when it hands the phone script an event of the CELLPHONE channel, ITEM_FOCUSED carries the id of the
+// tile that has focus and ITEM_SELECTED says one was chosen (flowTick makes the phone_select event of it).
+void phonePoll(uint64_t, const uint64_t* args, int argc, const uint64_t* ret) {
+    uint64_t cell[2];
+    if (argc < 2 || !ret || !(ret[0] & 0xFF) || static_cast<uint32_t>(args[0]) != kCellphoneChannel || !rd(args[1], cell, sizeof(cell))) return;
+    const uint32_t event = static_cast<uint32_t>(cell[0]), param = static_cast<uint32_t>(cell[1]);
+    if (event == kItemFocused) {
+        // The phone opens in the screen it was left in, and the items of its other screens (a message thread) come here too:
+        // only a tile of the home list (the game's or a plugin's) counts as the focused app.
+        bool tile = false;
+        {
+            std::lock_guard<std::mutex> lock(g_phoneMx);
+            for (int i = 0; i < g_homeN; i++) tile |= g_homeIds[i] == param;
+            for (int a = 0; a < g_phoneAppN; a++) tile |= g_phoneApps[a].id == param;
+        }
+        g_phoneRawFocus = param;
+        if (tile) g_phoneFocus = param;
+    } else if (event == kItemSelected) {
+        g_phoneSelectOn = g_phoneFocus.load(), g_phoneSelect = param;
+        g_phoneSelectHome = g_phoneRawFocus.load() == g_phoneFocus.load();  // the last item focused was a home tile
+        g_phoneSelectNew = true;
+    }
+}
+
 // After each "field changed" notice of a game script: find the list next to the announced cell, and when it is
 // complete and has none of ours, add ours. Any check that fails leaves the game's memory as it was.
 void phoneWatch(uint64_t, const uint64_t* args, int argc, const uint64_t*) {
-    if (!g_phoneAppN.load(std::memory_order_relaxed) || argc < 1 || !heapPtr(args[0])) return;
+    if ((!g_phoneAppN.load(std::memory_order_relaxed) && !g_phoneRead.load(std::memory_order_relaxed)) || argc < 1 || !heapPtr(args[0])) return;
     std::unique_lock<std::mutex> lock(g_phoneMx, std::try_to_lock);
-    if (!lock.owns_lock() || !g_phoneAppN) return;
+    if (!lock.owns_lock() || !(g_phoneAppN || g_phoneRead)) return;
     PhonePerf perf{g_perfLog.load(std::memory_order_relaxed) ? perfMs() : 0};
     const uint64_t youngAt = reinterpret_cast<uint64_t>(pattern(P_YOUNG_SPACE).at);
     uint64_t around[65], field = 0, young = q64(youngAt);
@@ -861,6 +930,16 @@ void phoneWatch(uint64_t, const uint64_t* args, int argc, const uint64_t*) {
         return;
     }
     g_phoneField = field;
+    g_homeN = 0;  // the game's tiles: not the ones a plugin added
+    for (uint32_t i = 0; i < s.count && i < kHomeMax; i++) {
+        bool ours = false;
+        for (int a = 0; a < g_phoneAppN; a++) ours |= g_phoneApps[a].id == s.ids[i];
+        if (!ours) g_homeFlags[g_homeN] = s.flags[i], g_homeIds[g_homeN++] = s.ids[i];
+    }
+    uint64_t sig = 1469598103934665603ull ^ s.list;  // the list's object and its tiles: a new list or a changed tile makes a new generation
+    for (int i = 0; i < g_homeN; i++) sig = (sig ^ g_homeIds[i] ^ (static_cast<uint64_t>(g_homeFlags[i]) << 32)) * 1099511628211ull;
+    if (sig != g_homeSig) g_homeSig = sig, g_homeGen++;
+    if (!g_phoneAppN) return;  // only reading: nothing to add
     if (s.lastId != kSettingsApp) g_phoneBuilding = true;
     if (!g_phoneBuilding || s.ours || s.lastId != kSettingsApp) return;
     g_phoneBuilding = false;
@@ -872,9 +951,17 @@ void phoneWatch(uint64_t, const uint64_t* args, int argc, const uint64_t*) {
     uint64_t block = reinterpret_cast<uint64_t>(vhGameBlock()), collections = block ? q64(block + kTlsHeap) + kHeapCollections : 0;
     if (!block || !readable(collections, 8)) return phoneSay("the VM heap's collection count is not readable, nothing added");
     int added = 0;
-    for (int a = 0; a < g_phoneAppN; a++) {
+    const uint32_t room = s.count < kPhoneVisible ? kPhoneVisible - s.count : 0;  // tiles that fit on the screen
+    const int put = static_cast<int>(std::min<uint32_t>(room, static_cast<uint32_t>(g_phoneAppN)));
+    if (put < g_phoneAppN && !g_phoneSaid) phoneSay("the home screen holds 24 tiles, so tiles of a plugin after them are left out");
+    const uint32_t wanted = s.count + static_cast<uint32_t>(put);  // the list's length when our tiles are in
+    for (int a = 0; a < put; a++) {
         const uint64_t gc0 = q64(collections);
         uint64_t tile = newObj(tileType), box = tile ? newObj(s.boxType) : 0;
+        // No room for all of ours: a bigger array for the list's data, made now with the tile and box so one check of
+        // the collection count covers all three. Its element is the box's type; the checks below accept it only when
+        // it is made the way the game made the old one.
+        uint64_t arr = (box && !a && wanted > s.cap) ? newArrayGuarded(wanted, s.boxType) : 0;
         young = q64(youngAt);
         if (tile && box && q64(collections) != gc0) {  // the field's young object may have moved too: the next open tries
             phoneSay("a garbage collection ran while a tile was made, nothing added this time");
@@ -883,6 +970,27 @@ void phoneWatch(uint64_t, const uint64_t* args, int argc, const uint64_t*) {
         // The allocations may have collected and moved things: read the list again through the field. Plain stores
         // are right only while everything written to is young (an old object would need the VM's card mark).
         PhoneList t{};
+        if (arr) {  // the new data: made as the old one was, then the box pointers moved over and the list pointed at it
+            uint64_t oldHead[5], newHead[5];
+            bool ok = isYoung(arr) && q32(arr + 8) == wanted && phoneList(q64(field), t) && t.count == s.count && t.data != arr &&
+                      rd(t.data, oldHead, sizeof(oldHead)) && rd(arr, newHead, sizeof(newHead)) &&
+                      (oldHead[0] & kHeaderMask) == (newHead[0] & kHeaderMask) && oldHead[2] == newHead[2] && oldHead[3] == newHead[3] &&
+                      oldHead[4] == newHead[4];
+            for (uint32_t i = 0; ok && i < t.count; i++) {
+                const uint64_t b = q64(t.data + 0x28 + 8ull * i);
+                ok = wr(arr + 0x28 + 8ull * i, &b, 8);
+            }
+            for (uint32_t i = t.count; ok && i < wanted; i++) ok = q64(arr + 0x28 + 8ull * i) == 0;
+            if (ok && q64(collections) == gc0 && wr(t.list + 8, &arr, 8)) {
+                vhLog("phone apps: the list's array is now %u long (was %u)", wanted, t.cap);
+            } else {
+                vhLog("phone apps: the bigger array was not as expected (length %u, header %llX against %llX, words %llX %llX %llX against %llX %llX %llX), "
+                      "nothing added", q32(arr + 8), static_cast<unsigned long long>(newHead[0]), static_cast<unsigned long long>(oldHead[0]),
+                      static_cast<unsigned long long>(newHead[2]), static_cast<unsigned long long>(newHead[3]), static_cast<unsigned long long>(newHead[4]),
+                      static_cast<unsigned long long>(oldHead[2]), static_cast<unsigned long long>(oldHead[3]), static_cast<unsigned long long>(oldHead[4]));
+                break;
+            }
+        }
         if (!tile || !box || !phoneList(q64(field), t) || t.count != s.count + added || t.count >= t.cap ||
             (box > tile ? box - tile < 0x20 : tile - box < 0x10) || !isYoung(tile) || !isYoung(box) || !isYoung(t.list) ||
             !isYoung(t.data) || (q64(tile) & kHeaderMask) != tileType || (q64(box) & kHeaderMask) != s.boxType) {
@@ -904,6 +1012,12 @@ void phoneWatch(uint64_t, const uint64_t* args, int argc, const uint64_t*) {
 }  // namespace
 
 void flowTick() {
+    if (g_phoneSelectNew.exchange(false)) {  // an item of the phone was chosen: tell the plugins
+        char json[80];
+        snprintf(json, sizeof(json), "{\"focused\":%u,\"item\":%u,\"home\":%s}", g_phoneSelectOn.load(), g_phoneSelect.load(),
+                 g_phoneSelectHome.load() ? "true" : "false");
+        eventEmit("phone_select", json);
+    }
     if (uint64_t field = g_phoneAnnounce.exchange(0)) {  // tiles were added: tell the UI, as the script does
         uint64_t ret[4] = {};
         NativeContext c{&field, ret, 1, 4};
@@ -989,6 +1103,66 @@ std::string storyCash() {
     return call(thread, cheat, kCashBody, {obj, 1}, &ret, 1);
 }
 
+// A new VM array of LENGTH elements of type ELEM, made by the VM's own array helper; 0 if it faulted (the heap may be
+// half-updated then, so every later VM call is refused).
+uint64_t newArrayGuarded(uint32_t length, uint64_t elem) {
+    __try {
+        return reinterpret_cast<uint64_t (*)(uint32_t, uint32_t, uint64_t)>(pattern(P_NEW_ARRAY).at)(length, length, elem);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_vmSuspect = true;
+        vhLog("award grant: new_array faulted 0x%08X: the script thread is suspect, every later flow call is refused", GetExceptionCode());
+        return 0;
+    }
+}
+
+// An award the way the game's scripts give one (research 2026-12-18, vicemenu-lane's B18 and vh-reach): its one grant
+// native, _0xD164F9540BA81328(inventory id, request). The request is a VM object of 48391b87:T3079, which the native's
+// worker (game+0x3EABFC0) takes only with that type's identity hash, filled as 08d17348 f_57101a fills it: VM +0 the
+// reason (0x43B7248B, the one it puts for none), +8 a value (0), +12 the award, +16 an array of T1626 {attribute,
+// value as float bits, u8 0}, +24 none. A cash award reads its amount from attribute 0x5A4BCFC9 (0xFE3D7BB4 the
+// wallet); an award that gives items (clothing: vh-reach) takes none. Its transaction id, or 0 and WHY.
+uint32_t grantAward(uint32_t inventory, uint32_t award, const GrantAttr* attrs, int n, std::string& why) {
+    constexpr uint32_t kProgram = 0x48391B87, kRequestType = 3079, kAttrType = 1626;
+    constexpr uint64_t kRequestHash = 0xC2C570759322BA5Bull, kAttrHash = 0x66ACC9FF61642ACBull, kGrant = 0xD164F9540BA81328ull;
+    const uint32_t reason = 0x43B7248B, zero = 0;
+    if (n < 0 || n > 16 || (n && !attrs)) return why = "bad attributes", 0;
+    if (!storyLayoutKnown()) return why = "this game build's programs are not known", 0;
+    if (std::string off = patternNeed({P_NEWOBJ, P_NEW_ARRAY, P_YOUNG_SPACE}); !off.empty()) return why = off, 0;
+    if (g_vmSuspect) return why = "an earlier script call faulted, the script thread is suspect", 0;
+    const uint64_t thread = scriptThread(), lib = thread ? libProgram(thread, true) : 0;
+    const uint64_t prog = lib ? importOf(lib, kProgram) : 0;
+    if (!prog) return why = "program 48391B87 not found through the script thread's imports", 0;
+    const uint64_t rec = typeRecord(prog, kRequestType), elem = typeRecord(prog, kAttrType);
+    if (q64(rec + kRecHash) != kRequestHash || q64(elem + kRecHash) != kAttrHash) return why = "the grant request's types are not as expected", 0;
+    void* h = nativeHandler(kGrant);
+    if (!h) return why = "the grant native is not in this build", 0;
+    // The request and its array are held only here: a collection would move or free them, so nothing is sent when
+    // the heap's collection count changed while they were made (as the phone tiles do).
+    const uint64_t block = reinterpret_cast<uint64_t>(vhGameBlock()), collections = block ? q64(block + kTlsHeap) + kHeapCollections : 0;
+    if (!block || !readable(collections, 8)) return why = "the VM heap's collection count is not readable", 0;
+    const uint64_t gc0 = q64(collections), req = newObj(rec), arr = req ? newArrayGuarded(static_cast<uint32_t>(n), elem) : 0;
+    const uint64_t young = q64(reinterpret_cast<uint64_t>(pattern(P_YOUNG_SPACE).at));
+    auto isYoung = [&](uint64_t p) { return p >= young && p - young < kYoungSize; };
+    if (!req || !arr) return why = "making the request failed", 0;
+    if (q64(collections) != gc0) return why = "a garbage collection ran while the request was made", 0;
+    // plain stores are right only while both are young (an old object would need the VM's card mark)
+    if (!is(req, rec) || !isYoung(req) || !isYoung(arr) || q32(arr + 8) != static_cast<uint32_t>(n) || q32(arr + 0x10) != 12)
+        return why = "the request or its array is not as expected (array length " + std::to_string(q32(arr + 8)) + ", element size " +
+                     std::to_string(q32(arr + 0x10)) + ")", 0;
+    if (!wr(req + 8, &reason, 4) || !wr(req + 16, &zero, 4) || !wr(req + 20, &award, 4) || !wr(req + 24, &arr, 8))
+        return why = "writing the request failed", 0;
+    const uint8_t flag = 0;
+    for (int i = 0; i < n; i++)
+        if (!wr(arr + 0x28 + i * 12, &attrs[i].attribute, 4) || !wr(arr + 0x2C + i * 12, &attrs[i].value, 4) || !wr(arr + 0x30 + i * 12, &flag, 1))
+            return why = "writing the request failed", 0;
+    uint64_t args[2] = {inventory, req}, ret[4] = {};
+    NativeContext c{args, ret, 2, 4};
+    if (DWORD x = runHandler(h, &c)) return why = "the grant native faulted " + hex(x), 0;
+    vhLog("award grant: award 0x%08X (%d attributes) into inventory %u: transaction 0x%08X", award, n, inventory, static_cast<uint32_t>(ret[0]));
+    if (!static_cast<uint32_t>(ret[0])) why = "the game made no transaction (0)";
+    return static_cast<uint32_t>(ret[0]);
+}
+
 // The story exports run the game's script VM and share this file's statics with the tick: script thread only.
 VH_API BOOL addStoryCash() {
     if (!onScriptThread()) return vhLog("addStoryCash: refused off the script thread"), FALSE;
@@ -1070,10 +1244,15 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap) {
     return static_cast<int>(act.size());
 }
 
+namespace { std::string phoneCacheCommand(const std::string& sub); }  // B41, with the phone's messages below
 std::vector<std::pair<std::string, bool>> flowCommand(const std::vector<std::string>& t) {
     std::vector<std::pair<std::string, bool>> out;
     std::string sub = t.size() > 1 ? t[1] : "";
     for (auto& c : sub) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (sub == "phonecache" && t.size() <= 3) {
+        const std::string line = phoneCacheCommand(t.size() == 3 ? t[2] : "");
+        return out.push_back({line, line.rfind("phonecache", 0) == 0}), out;
+    }
     if (sub == "arm" && t.size() <= 3 && (t.size() == 2 || _stricmp(t[2].c_str(), "clear") == 0)) {
         if (t.size() == 3) g_armed.clear();
         std::string line = g_armed.empty() ? "no node armed" : "armed:";
@@ -1282,9 +1461,314 @@ VH_API int phoneAppShown(uint32_t id) {
     return -1;
 }
 
+// Reading the home screen starts at a plugin's first call (the watchers on the script thread), once; ViceHook.ini [phone]
+// read=0 keeps it off, so phoneHomeApps, phoneHomeStatus and phoneHomeGeneration give -1 and phoneFocusedApp 0.
+static bool phoneReadOn() {
+    if (g_phoneRead) return true;
+    static const bool off = GetPrivateProfileIntW(L"phone", L"read", 1, (vhDir() + L"\\ViceHook.ini").c_str()) == 0;
+    static bool said;
+    if (off) {
+        if (!said) said = true, vhLog("phone: a plugin asked to read the home screen; off ([phone] read=0 in ViceHook.ini)");
+        return false;
+    }
+    if (!(nativeWatch(kFieldChanged, &phoneWatch) && nativeWatch(kPollEvent, &phonePoll))) return false;
+    g_phoneRead = true;
+    vhLog("phone: reading the home screen, for a plugin that asked ([phone] read=0 in ViceHook.ini turns it off)");
+    return true;
+}
+
+// The ids of the game's tiles on the phone's home screen, as the list was last seen (the game builds it each time the phone
+// opens): up to CAP of them into OUT, and the number there are (count with CAP 0). 0 until the phone has been opened, -1 when
+// this build's phone is not known or this is not the script thread (the first call starts the looking).
+VH_API int phoneHomeApps(uint32_t* out, int cap) {
+    if (cap < 0 || (cap && !out) || !storyLayoutKnown() || !patternNeed({P_YOUNG_SPACE}).empty()) return -1;
+    if (!phoneReadOn()) return -1;
+    std::lock_guard<std::mutex> lock(g_phoneMx);
+    for (int i = 0; i < cap && i < g_homeN; i++) out[i] = g_homeIds[i];
+    return g_homeN;
+}
+
+// The game's tiles on the phone's home screen with their flags words, copied together in one pass: up to CAP of each into IDS
+// and FLAGS (the same order as phoneHomeApps), and how many tiles there are (call it with CAP 0 to count). Bit 0 of a flags word is
+// the red notification badge (seen on 3 of the 10 tiles of a new story game: messages, fitness, social media); the other bits are
+// not known. As phoneHomeApps otherwise.
+VH_API int phoneHomeStatus(uint32_t* ids, uint32_t* flags, int cap) {
+    if (cap < 0 || (cap && (!ids || !flags)) || !storyLayoutKnown() || !patternNeed({P_YOUNG_SPACE}).empty()) return -1;
+    if (!phoneReadOn()) return -1;
+    std::lock_guard<std::mutex> lock(g_phoneMx);
+    for (int i = 0; i < cap && i < g_homeN; i++) ids[i] = g_homeIds[i], flags[i] = g_homeFlags[i];
+    return g_homeN;
+}
+
+// A counter that changes each time the phone's home list is rebuilt (the phone was opened again) or one of its tiles changes (a badge came or
+// went), so a mod can tell a new grid from the same one. -1 as phoneHomeApps (which also starts the looking on the script thread).
+VH_API int phoneHomeGeneration() {
+    if (!storyLayoutKnown() || !patternNeed({P_YOUNG_SPACE}).empty()) return -1;
+    if (!phoneReadOn()) return -1;
+    return static_cast<int>(g_homeGen.load() & 0x7FFFFFFF);
+}
+
+// The tile that has focus on the phone's home screen (its app id), 0 when none has been seen. The first call starts the
+// looking; -1 values are not used: 0 also means this build's phone is not known.
+VH_API uint32_t phoneFocusedApp() {
+    if (!storyLayoutKnown() || !patternNeed({P_YOUNG_SPACE}).empty()) return 0;
+    if (!phoneReadOn()) return 0;
+    return g_phoneFocus;
+}
+
+// ---- The phone's text messages (B41, build 1.0.2.1) ------------------------
+// The player's message history is a Dictionary<int thread, List<int message>> in the shared program 08D17348: its
+// entries are a native array whose element type is T16262 (0x18-byte entries {u32 hash = key & 0x7FFFFFFF, -1 when
+// free; i32 next; u64 key; value}), each value a T6358 list {+8 native array of u32 message keys, +0x10 u32 count}.
+// A native array: {-0x20 its own tag, -0x18 u32 count, u32 room, -0x10 element size, -0x08 flags, +0 element type,
+// items from +8} for the entries; for a list's keys the element type is at +0x20 and the items from +0x28. Found by the
+// element type in the GC spaces (homePC b41k-b41n, 2026-12-20). A message key is the message's text label.
+namespace {
+constexpr uint32_t kThreadEntryType = 16262, kThreadListType = 6358;
+struct PhoneThread { uint32_t thread; std::vector<uint32_t> messages; };
+// One store's threads, from its entries array
+std::vector<PhoneThread> threadsAt(uint64_t entries, uint64_t listRec, std::string* why) {
+    std::vector<PhoneThread> out;
+    const uint32_t count = q32(entries - 0x18), size = q32(entries - 0x10);
+    if (size != 0x18 || count > 4096) return *why = "the message store isn't as expected (entry size " + std::to_string(size) + ")", out;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t e = entries + 8 + 0x18ull * i;
+        if (static_cast<int32_t>(q32(e)) < 0) continue;  // a free entry
+        const uint64_t list = q64(e + 0x10), arr = q64(list + 8);
+        if (!is(list, listRec)) continue;
+        PhoneThread t{static_cast<uint32_t>(q64(e + 8)), {}};
+        const uint32_t n = q32(list + 0x10);
+        if (n > 4096 || n > q32(arr + 8) || q32(arr + 0x10) != 4) continue;
+        t.messages.resize(n);
+        if (n && !rd(arr + 0x28, t.messages.data(), n * 4ull)) continue;
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+// The store last found: the Dictionary that owns its entries array, the field that holds the array and the program the
+// types came from. Each call checks them and reads through them; a miss scans the heaps again (85 ms on the test save, b41t), so a
+// mod that reads every thread at once pays one scan, not one a call. A field that now points at another entries
+// array (the dictionary grew) is followed without a scan. shortcut: with no owner found, the entries array itself is
+// kept and checked by its type only, so a grown dictionary is missed until the next scan; seen on no run so far.
+struct StoreCache { uint64_t prog = 0, owner = 0, ownerRec = 0, entries = 0; uint32_t off = 0; int64_t delta = 0; int scans = 0; };
+StoreCache g_store;
+uint64_t storeCached(uint64_t prog, uint64_t entryRec, uint64_t listRec) {
+    const StoreCache& c = g_store;
+    if (!c.entries || c.prog != prog) return 0;
+    if (!c.owner) return is(c.entries, entryRec) && is(q64(c.entries + 24), listRec) ? c.entries : 0;
+    if (!is(c.owner, c.ownerRec)) return 0;
+    const uint64_t e = q64(c.owner + c.off) + c.delta;
+    return is(e, entryRec) ? e : 0;
+}
+// Scans for the store and the Dictionary that holds it: a word in the heaps that points at the entries array (or at
+// its header, up to 0x20 before), in an object up to 0x80 bytes before it that is a Dictionary.
+uint64_t storeScan(uint64_t prog, uint64_t entryRec, uint64_t listRec, std::string* why) {
+    std::vector<uint64_t> stores;
+    scanHeaps([&](uint64_t at, uint64_t h) {
+        if (h == entryRec && is(q64(at + 24), listRec) && stores.size() < 8 && std::find(stores.begin(), stores.end(), at) == stores.end())
+            stores.push_back(at);  // first value a thread list
+    });
+    g_store = {prog, 0, 0, 0, 0, 0, g_store.scans + 1};
+    if (stores.empty()) return *why = "the message store isn't in the script heaps", 0;
+    if (stores.size() > 1) {  // shortcut: the first is taken; one store was seen on every run since the scan stopped walking one allocation twice
+        static size_t told;
+        if (stores.size() != told) vhLog("phoneThreads: %zu message stores in the heaps, the first taken", stores.size()), told = stores.size();
+    }
+    const uint64_t at = stores[0];
+    StoreCache c{prog, 0, 0, at, 0, 0, g_store.scans};
+    scanHeaps([&](uint64_t r, uint64_t v) {  // V: the word itself (its top byte cleared; a heap address has none)
+        if (c.owner || v > at || at - v > 0x20) return;
+        for (uint32_t off = 8; off <= 0x80; off += 8)
+            if (dictionary(r - off)) { c.owner = r - off, c.ownerRec = q64(c.owner) & kHeaderMask, c.off = off, c.delta = static_cast<int64_t>(at - v); return; }
+    });
+    g_store = c;
+    vhLog("phoneThreads: the message store found at 0x%llX (scan %d), %s", static_cast<unsigned long long>(at), c.scans,
+          c.owner ? ("owner Dictionary " + hex(c.owner) + " field +" + std::to_string(c.off) + (c.delta ? " (to the array's header -" + std::to_string(c.delta) + ")" : "")).c_str()
+                  : "no owner found: the array itself is kept");
+    return at;
+}
+std::vector<PhoneThread> phoneThreadsRead(std::string* why) {
+    const uint64_t thread = scriptThread(), prog = thread ? libProgram(thread, false) : 0;
+    const uint64_t entryRec = prog ? typeRecord(prog, kThreadEntryType) : 0, listRec = prog ? typeRecord(prog, kThreadListType) : 0;
+    if (!entryRec || !listRec) return *why = "program 08D17348 not found", std::vector<PhoneThread>{};
+    uint64_t at = storeCached(prog, entryRec, listRec);
+    if (!at && !(at = storeScan(prog, entryRec, listRec, why))) return {};
+    std::vector<PhoneThread> t = threadsAt(at, listRec, why);
+    if (why->empty()) return t;
+    g_store.entries = 0;  // read wrong: scan next time
+    return {};
+}
+// flow phonecache [show|spoil]: the cache's state, or (tests) point the owner's field 8 bytes off, so the next call
+// finds it wrong and scans again
+std::string phoneCacheCommand(const std::string& sub) {
+    StoreCache& c = g_store;
+    if (sub == "spoil") {
+        if (!c.entries) return "nothing cached";
+        if (c.owner) c.off += 8; else c.entries += 8;
+    } else if (!sub.empty() && sub != "show") return "flow phonecache [show|spoil]";
+    return "phonecache scans " + std::to_string(c.scans) + " entries " + hex(c.entries) + " owner " + hex(c.owner) + " field +" + std::to_string(c.off) + (sub == "spoil" ? " (spoiled)" : "");
+}
+// The read state (B41 slice 2b): each message's flags word, in a table of the script program 48391B87 (type T3715: a
+// native array of {u32 message key, u32 flags}, 5280 slots on 1.0.2.1, the save's ScriptTextMessage #2c453141[] slot
+// for slot; homePC b41u, b41v). The masks are the message script's own, as the save editor decoded them
+// (gta6-save-editor research/pso/findings/content.md). The table is found by its element type, in the native array
+// form the store has, and kept until the store's cache scans again (a save load makes a new store, b41l3); its type
+// is checked on every call too.
+constexpr uint32_t kReadStateProgram = 0x48391B87, kReadStateType = 3715;
+struct StateCache { uint64_t table = 0; int storeScan = -1; };
+StateCache g_state;
+bool stateType(uint64_t rec) { return rec && q32(rec + kRecIndex) == kReadStateType && q32(q64(rec + kRecProgram) + 0x10) == kReadStateProgram; }
+// The thread order (B41 slice 2b): a list of the same program (type T1625, 200 slots on 1.0.2.1) holds every thread,
+// newest first; each lead's phone list (type T3972) is that order with the other phone's threads left out (homePC
+// b41z). Found by its element type, as the read state is, and checked on every call to hold only the store's threads.
+constexpr uint32_t kThreadOrderType = 1625;
+struct OrderCache { uint64_t list = 0; int storeScan = -1; };
+OrderCache g_order;
+bool orderType(uint64_t rec) { return rec && q32(rec + kRecIndex) == kThreadOrderType && q32(q64(rec + kRecProgram) + 0x10) == kReadStateProgram; }
+// The list's filled items when every one is a thread of THREADS, else empty
+std::vector<uint32_t> orderAt(uint64_t a, const std::unordered_set<uint32_t>& threads) {
+    std::vector<uint32_t> items(q32(a + 8) <= 4096 ? q32(a + 8) : 0), out;
+    if (items.empty() || !rd(a + 0x28, items.data(), items.size() * 4)) return out;
+    for (uint32_t k : items)
+        if (k && !threads.count(k)) return {};
+        else if (k) out.push_back(k);
+    return out;
+}
+// The store's threads, newest first, from that list; empty with WHY when it can't be found. Call after phoneThreadsRead.
+std::vector<uint32_t> threadOrder(const std::unordered_set<uint32_t>& threads, std::string* why) {
+    const uint64_t tag = g_store.entries ? q64(g_store.entries - 0x20) : 0;
+    if (!tag) return *why = "no message store", std::vector<uint32_t>{};
+    if (g_order.storeScan == g_store.scans && g_order.list && q64(g_order.list) == tag && orderType(q64(g_order.list + 0x20)))
+        if (std::vector<uint32_t> o = orderAt(g_order.list, threads); !o.empty()) return o;
+    uint64_t best = 0;
+    size_t bestN = 0;
+    std::unordered_map<uint64_t, bool> recs;
+    std::vector<uint64_t> lists;
+    scanHeaps([&](uint64_t p, uint64_t v, const uint64_t* w, size_t left) {
+        if (v != tag || left < 5 || static_cast<uint32_t>(w[2]) != 4 || lists.size() >= 64) return;
+        const auto r = recs.try_emplace(w[4], false);
+        if (r.second) r.first->second = orderType(w[4]);
+        if (r.first->second) lists.push_back(p);
+    });
+    for (uint64_t p : lists)  // the one holding the most of the store's threads, and nothing else
+        if (const size_t n = orderAt(p, threads).size(); n > bestN) best = p, bestN = n;
+    g_order = {best, g_store.scans};
+    if (!best) return *why = "the thread order isn't in the script heaps", std::vector<uint32_t>{};
+    vhLog("phoneThreads: the thread order found at 0x%llX (%zu of %zu threads, %zu lists of its type)", static_cast<unsigned long long>(best), bestN,
+          threads.size(), lists.size());
+    return orderAt(best, threads);
+}
+// Every message's flags in the table, by key; empty with WHY when the table can't be found. Call after phoneThreadsRead.
+// The table's address, 0 with WHY when it can't be found. Call after the store is found (its tag).
+uint64_t stateTable(std::string* why) {
+    const uint64_t tag = g_store.entries ? q64(g_store.entries - 0x20) : 0;  // the native arrays' tag, as the store's
+    if (!tag) return *why = "no message store", 0;
+    uint64_t a = g_state.storeScan == g_store.scans ? g_state.table : 0;
+    if (a && !(q64(a) == tag && q32(a + 0x10) == 8 && stateType(q64(a + 0x20)))) a = 0;
+    if (!a) {
+        std::vector<uint64_t> found;
+        std::unordered_map<uint64_t, bool> recs;  // each element type checked once
+        scanHeaps([&](uint64_t p, uint64_t v, const uint64_t* w, size_t left) {
+            if (v != tag || left < 5 || static_cast<uint32_t>(w[2]) != 8 || found.size() >= 4) return;  // +0x10 element size
+            const auto r = recs.try_emplace(w[4], false);  // +0x20 element type
+            if (r.second) r.first->second = stateType(w[4]);
+            if (r.first->second && std::find(found.begin(), found.end(), p) == found.end()) found.push_back(p);
+        });
+        g_state = {found.empty() ? 0 : found[0], g_store.scans};
+        if (found.empty()) return *why = "the messages' read state isn't in the script heaps", 0;
+        vhLog("phoneThreads: the messages' read state found at 0x%llX (%u slots)%s", static_cast<unsigned long long>(found[0]), q32(found[0] + 8),
+              found.size() > 1 ? ", the first of more than one" : "");  // shortcut: the first is taken; one was seen on every run
+        a = found[0];
+    }
+    return a;
+}
+// The table's {key, flags} cells, empty with WHY when it can't be read
+const std::vector<uint32_t>& stateCells(std::string* why) {
+    static std::vector<uint32_t> cells;
+    cells.clear();
+    const uint64_t a = stateTable(why);
+    const uint32_t n = a ? q32(a + 8) : 0;
+    if (!a || n > 65536) return cells;
+    cells.resize(n * 2ull);
+    if (!rd(a + 0x28, cells.data(), cells.size() * 4)) cells.clear(), g_state.table = 0, *why = "the messages' read state can't be read";
+    return cells;
+}
+std::unordered_map<uint32_t, uint32_t> messageStates(std::string* why) {
+    std::unordered_map<uint32_t, uint32_t> out;
+    const std::vector<uint32_t>& cells = stateCells(why);
+    for (size_t i = 0; i + 1 < cells.size(); i += 2)
+        if (cells[i]) out[cells[i]] = cells[i + 1];
+    return out;
+}
+}  // namespace
+
+// The phone's message threads and their messages (sdk/inc/main.h). Script thread; -1 when this build isn't known.
+VH_API int phoneThreads(VhPhoneThread* out, int cap) {
+    if (cap < 0 || (cap && !out) || !onScriptThread() || !storyLayoutKnown() || !patternNeed({P_OLD_SPACE, P_YOUNG_SPACE}).empty()) return -1;
+    std::string why;
+    std::vector<PhoneThread> t = phoneThreadsRead(&why);
+    if (!why.empty()) {
+        static std::string last;
+        if (why != last) vhLog("phoneThreads: %s", why.c_str()), last = why;
+        return -1;
+    }
+    std::unordered_map<uint32_t, uint32_t> st;
+    if (cap) {
+        st = messageStates(&why);
+        static std::string last;
+        if (why != last) vhLog("phoneThreads: %s", why.empty() ? "the read state is readable again" : why.c_str()), last = why;
+        // newest first, as the order list has them; a thread it doesn't hold yet goes after, in the store's order
+        std::string owhy;
+        std::unordered_set<uint32_t> keys;
+        for (const PhoneThread& x : t) keys.insert(x.thread);
+        const std::vector<uint32_t> order = threadOrder(keys, &owhy);
+        static std::string lastOrder;
+        if (owhy != lastOrder) vhLog("phoneThreads: %s", owhy.empty() ? "the thread order is readable again" : owhy.c_str()), lastOrder = owhy;
+        std::unordered_map<uint32_t, size_t> place;
+        for (size_t i = 0; i < order.size(); i++) place.emplace(order[i], i);
+        std::stable_sort(t.begin(), t.end(), [&](const PhoneThread& a, const PhoneThread& b) {
+            const auto pa = place.find(a.thread), pb = place.find(b.thread);
+            return (pa == place.end() ? SIZE_MAX : pa->second) < (pb == place.end() ? SIZE_MAX : pb->second);
+        });
+    }
+    for (int i = 0; i < cap && i < static_cast<int>(t.size()); i++) {
+        int unread = st.empty() ? -1 : 0;
+        for (uint32_t m : t[i].messages)
+            if (const auto s = st.find(m); s != st.end() && (s->second & 0xFF000) == 0x1000) unread++;
+        out[i] = {t[i].thread, static_cast<int>(t[i].messages.size()), t[i].messages.empty() ? 0 : t[i].messages.back(), unread};
+    }
+    return static_cast<int>(t.size());
+}
+
+VH_API int phoneMessageState(uint32_t message) {
+    if (!onScriptThread() || !storyLayoutKnown() || !patternNeed({P_OLD_SPACE, P_YOUNG_SPACE}).empty()) return -1;
+    // one message: the caches checked and the table searched, no read of the store (b41o3: a mod asking for every
+    // message's state read the whole store each time, 2 s for 229)
+    std::string why;
+    const uint64_t thread = scriptThread(), prog = thread ? libProgram(thread, false) : 0;
+    const uint64_t entryRec = prog ? typeRecord(prog, kThreadEntryType) : 0, listRec = prog ? typeRecord(prog, kThreadListType) : 0;
+    if (!entryRec || !listRec || (!storeCached(prog, entryRec, listRec) && phoneThreadsRead(&why).empty())) return -1;
+    const std::vector<uint32_t>& cells = stateCells(&why);
+    for (size_t i = 0; i + 1 < cells.size(); i += 2)
+        if (message && cells[i] == message) return static_cast<int>(cells[i + 1] & 0x7FFFFFFF);
+    return -1;
+}
+
+VH_API int phoneMessages(uint32_t thread, uint32_t* out, int cap) {
+    if (cap < 0 || (cap && !out) || !onScriptThread() || !storyLayoutKnown() || !patternNeed({P_OLD_SPACE, P_YOUNG_SPACE}).empty()) return -1;
+    std::string why;
+    for (const PhoneThread& t : phoneThreadsRead(&why))
+        if (t.thread == thread) {
+            for (int i = 0; i < cap && i < static_cast<int>(t.messages.size()); i++) out[i] = t.messages[i];
+            return static_cast<int>(t.messages.size());
+        }
+    return -1;
+}
+
 // reloadPlugins: the plugins that added the tiles are about to be unloaded (watchersDrop takes the watcher).
 void phoneAppsDrop() {
     std::lock_guard<std::mutex> lock(g_phoneMx);
+    g_phoneRead = false, g_homeN = 0, g_phoneFocus = 0, g_phoneSelectNew = false, g_homeSig = 0;
     g_phoneAppN = 0, g_phoneAnnounce = 0, g_phoneNotices = 0;
 }
 
@@ -1294,4 +1778,114 @@ int phoneListCount(uint64_t list, uint32_t* lastId) {
     if (!phoneList(list, s)) return 0;
     if (lastId) *lastId = s.lastId;
     return static_cast<int>(s.count);
+}
+
+// ---- Script access (scriptList, scriptStatics, scriptFunctionCall, scriptNativeAs) ------------------------------
+// The running scripts come from the game's own iterator natives. A thread id goes to its thread object (the wrapper)
+// the way IS_THREAD_ACTIVE's handler does it: its call at +0x1A to a check (game+0x20F2E30 on 1.0.2.1) whose two
+// calls turn the id into a handle (+0x12) and the handle into the wrapper (+0x1D). The wrapper keeps the script's hash
+// at +0x2B8, its root program at +0x270 and its statics block at +0x2C0, the block the VM's static loads read (cases
+// 90 to 97: the block plus the module's static offset, +0xC of its entry in the root program's imports). The VM
+// thread running now (TLS +0x1478) points at its own wrapper at +8, which is where natives read "this thread" from
+// (GET_ID_OF_THIS_THREAD, GET_HASH_OF_THIS_SCRIPT_NAME). Measured in game on 1.0.2.1, 2026-12-18.
+namespace {
+constexpr uint64_t kIterReset = 0x232797B2C6C7D147ull, kIterNext = 0x817C8283C31C04E9ull, kHashOfThread = 0xCA4D7C2F8DB34762ull,
+                   kIsThreadActive = 0x27059BE8B91651C9ull;
+struct ThreadLookup { void (*idToHandle)(uint32_t*, uint32_t); uint64_t (*handleToWrapper)(uint32_t); };
+const ThreadLookup& threadLookup() {
+    static const ThreadLookup t = [] {
+        ThreadLookup r{};
+        static const uint8_t kHead[] = {0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x74, 0x24, 0x24, 0x89, 0xD3, 0x89, 0xCA, 0x48, 0x89, 0xF1, 0xE8};
+        auto target = [](uint64_t call) { int32_t d = static_cast<int32_t>(q32(call + 1)); return call + 5 + d; };
+        const uint64_t h = reinterpret_cast<uint64_t>(nativeHandler(kIsThreadActive));
+        if (!h || q8(h + 0x1A) != 0xE8) return r;
+        const uint64_t f = target(h + 0x1A);
+        uint8_t b[sizeof(kHead)];
+        if (!rd(f, b, sizeof(b)) || memcmp(b, kHead, sizeof(kHead)) || q8(f + 0x1D) != 0xE8) return r;
+        r.idToHandle = reinterpret_cast<void (*)(uint32_t*, uint32_t)>(target(f + 0x12));
+        r.handleToWrapper = reinterpret_cast<uint64_t (*)(uint32_t)>(target(f + 0x1D));
+        return r;
+    }();
+    return t;
+}
+uint64_t wrapperGuarded(const ThreadLookup& l, uint32_t id) {
+    __try {
+        uint32_t handle = 0;
+        l.idToHandle(&handle, id);
+        return handle ? l.handleToWrapper(handle) : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+// Thread ID's wrapper, 0 when it isn't running or isn't laid out as measured (its program must carry its hash)
+uint64_t wrapperOf(uint32_t id) {
+    const ThreadLookup& l = threadLookup();
+    if (!id || !l.idToHandle || !knownBuild()) return 0;
+    const uint64_t w = wrapperGuarded(l, id), prog = w && readable(w + 0x2C0, 8) ? q64(w + 0x270) : 0;
+    return prog && readable(prog + 0x148, 8) && q32(prog + 0x10) == q32(w + 0x2B8) && q64(w + 0x2C0) ? w : 0;
+}
+// PROG's import entry for MODULE (0: PROG itself, entry 0); 0 when it doesn't import it
+uint64_t importEntry(uint64_t prog, uint32_t module) {
+    const uint64_t tab = q64(prog + 0x148);
+    const uint32_t n = q32(prog + 0x144);
+    if (!tab || !n) return 0;
+    if (!module) return tab;
+    for (uint32_t i = 0; i < n && i < 512; i++)
+        if (q32(tab + i * 24ull + 8) == module) return tab + i * 24ull;
+    return 0;
+}
+}  // namespace
+
+VH_API int scriptList(uint32_t* ids, uint32_t* hashes, int cap) {
+    if (!onScriptThread() || !knownBuild() || cap < 0 || (cap && !ids)) return -1;
+    nativeInit(kIterReset), nativeCall();
+    int n = 0;
+    for (int guard = 0; guard < 1024; guard++) {
+        nativeInit(kIterNext);
+        const uint32_t id = static_cast<uint32_t>(nativeCall()[0]);
+        if (!id) break;
+        if (n < cap) {
+            ids[n] = id;
+            if (hashes) nativeInit(kHashOfThread), nativePush64(id), hashes[n] = static_cast<uint32_t>(nativeCall()[0]);
+        }
+        n++;
+    }
+    return n;
+}
+
+VH_API void* scriptStatics(uint32_t threadId, uint32_t module) {
+    const uint64_t w = wrapperOf(threadId), e = w ? importEntry(q64(w + 0x270), module) : 0;
+    return e ? reinterpret_cast<void*>(q64(w + 0x2C0) + q32(e + 0xC)) : nullptr;
+}
+
+VH_API BOOL scriptFunctionCall(uint32_t program, uint32_t offset, const uint64_t* args, int argc, uint64_t* ret, int retc) {
+    g_lastFunctionCall = kVmSuspect + 1;
+    if (!onScriptThread() || !knownBuild() || argc < 0 || argc > 64 || (argc && !args) || retc < 0 || retc > 16 || (retc && !ret))
+        return FALSE;
+    if (!pattern(P_SCRIPT_CALL).at) return vhLog("scriptFunctionCall: %s", patternNeed({P_SCRIPT_CALL}).c_str()), FALSE;
+    const uint64_t thread = scriptThread(), root = thread ? q64(thread + 0x20) : 0;
+    const uint64_t e = root ? importEntry(root, program) : 0, prog = e ? q64(e) : 0;
+    if (!prog) return vhLog("scriptFunctionCall: program %08X isn't imported by the script ViceHook runs in", program), FALSE;
+    FnRef fn{offset, 0, prog};
+    const DWORD x = scriptCall(thread, &fn, static_cast<uint32_t>(argc), args, ret, static_cast<uint32_t>(retc));
+    g_lastFunctionCall = x;
+    if (x) vhLog("scriptFunctionCall: 0x%X in %08X %s", offset, program, x == kVmSuspect ? "refused: an earlier call faulted" : x == kNoResult ? "did not return" : "faulted");
+    return x ? FALSE : TRUE;
+}
+
+VH_API BOOL scriptNativeAs(uint32_t threadId, uint64_t native, const uint64_t* args, int argc, uint64_t* ret, int retc) {
+    if (!onScriptThread() || argc < 0 || argc > 32 || (argc && !args) || retc < 0 || retc > 4 || (retc && !ret)) return FALSE;
+    const uint64_t thread = scriptThread(), w = wrapperOf(threadId);
+    void* h = nativeHandler(native);
+    if (!thread || !w || !h) return FALSE;
+    uint64_t cells[32] = {}, out[4] = {};
+    if (argc) memcpy(cells, args, sizeof(uint64_t) * argc);
+    NativeContext c{cells, out, argc, 4};
+    const uint64_t own = q64(thread + 8);
+    *reinterpret_cast<uint64_t*>(thread + 8) = w;  // the natives read "this thread" through it
+    const DWORD x = runHandler(h, &c);
+    *reinterpret_cast<uint64_t*>(thread + 8) = own;
+    if (x) return vhLog("scriptNativeAs: native %016llX as thread %u faulted 0x%08lX", static_cast<unsigned long long>(native), threadId, x), FALSE;
+    if (retc) memcpy(ret, out, sizeof(uint64_t) * retc);
+    return TRUE;
 }

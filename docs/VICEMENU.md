@@ -60,9 +60,11 @@ doesn't know, or a bad value, is skipped and counted in ViceHook.log.
 ## The mouse
 
 With the menu open, the mouse works on it too. The row under the cursor is highlighted, and a click uses it. On a
-choice a click moves to the next option, and dragging left or right moves through them. The wheel scrolls, and a
-right click goes back. Clicks and the wheel over the menu don't reach the game. The search page and the name page
-take typing from the keyboard as before.
+choice a click moves to the next option, and dragging left or right moves through them. The wheel scrolls a long page
+(on a short one it moves the selection), and a right click goes back. Clicks and the wheel over the menu don't reach
+the game. The search page and the name page take typing from the keyboard as before. Under larp's keyboard and mouse
+controls, larp hides the cursor for its camera, so the open menu draws a pointer of its own and the camera stops until
+the menu closes.
 
 ## Keys page
 
@@ -161,7 +163,13 @@ stand, lean, lie down, carry, with a prop, use an item and more, plus birds, mam
 `tools/scenariolist.py` reads them from the game's scenario files, and leaves out the 187 that only start at a spot of their own (a self-test tried every one where the player stands), Mechanic among them. A scenario has no name in the files, so each one
 is named after the first anim scene it plays (scenario@sit@chair@drink@male@coreanimscene is "sit chair drink male").
 You play it where you stand, and "Stop the animation" ends it. The animal ones only play when you are that animal
-(Change model). Playing a single animation clip isn't there yet: no native of the 6,829 is known to play one.
+(Change model).
+
+Clips (on the Animations page) plays the game's animations one by one: 37,525 clips from 6,959 animation
+dictionaries, in six groups (dances, gestures, faces, club, sports, and the loops of the scenarios). Pick a group, then
+a dictionary, then a clip: it plays on you again and again until "Stop the animation". `tools/cliplist.py` reads
+the names from the game's clip files (anim.rpf), where each clip is named as pack:/<clip>.clip. It plays through
+PLAY_ENTITY_SCRIPTED_ANIM, with the settings block the game's own scripts fill in for it.
 
 Some player values can't be read on 1.0.2.1, so the page leaves them out:
 
@@ -227,7 +235,8 @@ weapons away: the game takes a weapon by its inventory id, not by its key, and t
 Repair and clean, indestructible, auto repair, engine power (up to x50), speed boost, stop, jump, flip upright, fix
 tyres, open / close all doors, lock / unlock, lights, engine on, seatbelt, invisible vehicle and explode.
 
-Since 0.14.0 also: Fly, which turns the vehicle's gravity off. W moves it the way the camera points and S backs it
+Since 0.14.0 also: Siren (off, lights only, or lights and sound), for any vehicle with one. Fly, which turns the
+vehicle's gravity off. W moves it the way the camera points and S backs it
 up; with neither held it stays where it is. Auto drive lets the game drive you around, and "Drive me to the waypoint"
 drives you to the map waypoint.
 
@@ -279,7 +288,8 @@ game's own pictures where available. The overlay reads them from `data/ttdb/ui/t
 The current catalog has built-in pictures for all 475 rims, 278 vehicles, 26 props and 113 inventory entries on
 game build 1.0.2.1. These previews need no download and write no pictures to disk. Use the matching ViceHook.dll and ViceMenu.asi.
 If the game is in a separate folder and the overlay cannot find it, set the `VICEHOOK_GAME_DIR`
-environment variable to the game folder before starting the launcher.
+environment variable to the game folder before starting the launcher. VODKA's Linux launcher (`linux/run.sh`) sets
+`LARP_GAME_DIR`, which ViceHook also reads.
 
 For vehicles, props and inventory entries without pictures, you can still put a `VicePreviews` folder beside `ViceMenu.asi`. Put
 `vehicles/<model>.webp`, `props/<model>.webp` or `weapons/<key>.webp` in it.
@@ -289,7 +299,18 @@ without `0x`. A 400 × 225 image works well. WebP needs a compatible Windows ima
 WebP file isn't there. If an image is missing, the menu looks the way it did before. Garage shows the base model.
 Restart the game after changing the files.
 
-The optional files are available in a pack by afkarxyz,
+Since 0.14.0 you can also make these files yourself from your own copy of the game, with no download:
+
+1. Install [Blender](https://www.blender.org/) and vicerpf (0.3.4 or later), and build vicerpf's archive index
+   (`vicerpf index <game>`).
+2. Run `python tools/previews.py <game> <index.tsv> <mods>\VicePreviews --vicerpf <path to vicerpf.exe>`.
+
+It draws every prop of the lists, and every vehicle the game has no picture of, from the game's own models and
+textures: 400 × 225, a three-quarter view. It takes about a second a model, so all 26,566 props take most of a
+day. Add `--only 20` for a quick try, or `--kinds vehicles` for the 47 vehicles alone. Pictures already there are
+kept. Nothing from the game is put in ViceHook's downloads: the pictures are made on your machine.
+
+The optional files are also available in a pack by afkarxyz,
 [VicePreviews.zip](https://github.com/afkarxyz/vicehook/releases/tag/VicePreviews) (121 MB), with 13,948 of them
 (every vehicle, prop and weapon). Unzip it into the mods folder.
 
@@ -335,14 +356,15 @@ or forget it. A hotkey can go to one (`Go to <name>`).
 Landmarks: 149 places by name. They're the start points of the story's missions, from the game's script data (build
 1.0.2.1, `tools/landmarks.py`). You get to them the same way as the waypoint.
 
-Places (since 0.14.0): the map's own regions, 1,144 of them, from the game's map shapes (`tools/placelist.py`): the
-state, 5 counties, 2 districts, 52 cities and towns, 182 neighbourhoods, 836 smaller areas and 66 bodies of water.
-A region's name hash is the joaat of `region_` and its name, so 96 of them get their name from the game's own text
+Places (since 0.14.0): the map's own regions, 1,086 of them, from the game's map shapes (`tools/placelist.py`): the
+state, 5 counties, 2 districts, 50 cities and towns, 172 neighbourhoods, 790 smaller areas and 66 bodies of water.
+That leaves out the 58 whose point has no ground, or ground under water (a self-test visited every one, and two more
+landed in the sea in later runs). A region's name hash is the joaat of `region_` and its name, so 94 of them get their name from the game's own text
 (Little Cuba, Port Gellhorn, Vice-Dale County). The files give no name for the rest, so they're listed by the region
 they lie in ("Downtown, area 1"). Then 2,190 activity spots in 15 kinds, from the shapes the game uses for them:
 stunt jumps, base jumps, bridges to fly under, knife flights, drone races, photo spots, discoverables, puzzles,
 secrets, activities and strangers, points of interest, shops, gas stations, properties and sports. The game gives a
-spot no name, so it's listed by kind and region ("Little Cuba, shop 2"). That makes 3,334 places. The menu search
+spot no name, so it's listed by kind and region ("Little Cuba, shop 2"). That makes 3,276 places. The menu search
 finds them all. You go to a point inside the region and the menu
 finds the ground, as for the waypoint. Also: Nearest places (the 20 closest), Back to where I was (the last 20
 teleports), and Go to coordinates (type x y and an optional z, in whole metres). The 35 regions outside every county
@@ -375,6 +397,11 @@ locationnamelookups.meta (`tools/interiorlabels.py`, 735 names).
 - Misc: show position, speedometer, clear screen effects, next radio track, stop camera shake, log position, language
   (automatic, English, Simplified Chinese), check for a new version at start.
 
+When the game's autosave starts and a mod is on (another plugin, or a Lua mod you added), ViceMenu shows a short notice
+that names up to three of them: "Saving with mods on: ... The save may not load without them." It shows at most once in
+two minutes. Misc's "Warn when a save starts with mods on" turns it off (`saveWarning=0` in ViceMenu.ini). It doesn't see
+a save made from the pause menu: ViceHook has no event for that one.
+
 ### Plugins
 
 Added in 0.12.0. The pages C++ plugins add with ViceHook's menu functions (`menuPageAdd`), each with its items.
@@ -388,7 +415,7 @@ mods, and since 0.12.0 Time per frame, which shows how long each mod takes a fra
 ## Settings (ViceMenu.ini)
 
 ViceMenu keeps its settings in `ViceMenu.ini` next to `ViceMenu.asi`. That's every toggle and choice, the saved
-positions, the keys and hotkeys, favourites, recently spawned, the garage, the language and the update check. Freeze
+positions, the keys and hotkeys, favourites, recently spawned, the garage and the language. Freeze
 and no-clip aren't kept. They always start off.
 
 It's written within 2 s of a change and when the menu closes. It goes to a temporary file first, which then gets
@@ -401,7 +428,6 @@ that setting keeps its default and ViceMenu says how many it skipped. Delete the
 ```ini
 [menu]
 language=auto            ; auto (the Windows display language), en or zh-CN
-checkUpdates=0           ; 1: ask GitHub for the latest release at start (below); no line: the menu asks once
 god=1
 runRate=2                ; choices are the option's index, 0 = the first
 [keys]                   ; F1..F24, NUMPAD0..NUMPAD9, A..Z, 0..9, RETURN, ESCAPE, SPACE, TAB, BACK, INSERT,
@@ -436,6 +462,72 @@ vehGod=1
 
 The `;` notes in that example are only there for reading. In the real file a comment has to be a whole line starting
 with `;` or `#`. So leave them out. The Keys page writes `[keys]` and the hotkeys for you.
+
+### The `[menu]` keys
+
+ViceMenu saves each setting you change as one line in `[menu]`. A toggle is `1` (on) or `0` (off). A choice is the
+number of the option in its list, counting from 0. A line that is missing keeps its default. So does one ViceMenu
+can't read. The Item column is the English label in the menu. A `ViceMenu.theme` file wins over `accent` and `layout`.
+
+Toggles:
+
+| Key | Item | Default | Since |
+|---|---|---|---|
+| `god` | God mode | off | 0.6.0 |
+| `neverWanted` | Never wanted | off | 0.6.0 |
+| `policeIgnore` | Police ignore you | off | 0.6.0 |
+| `everyoneIgnore` | Everyone ignores you | off | 0.6.0 |
+| `noRagdoll` | No ragdoll | off | 0.6.0 |
+| `invisible` | Invisible | off | 0.6.0 |
+| `stamina` | Unlimited stamina | off | 0.6.0 |
+| `focus` | Unlimited focus | off | 0.14.0 |
+| `fastRun` | Fast run | off | 0.6.0 |
+| `superJump` | Super jump | off | 0.6.0 |
+| `walkOnWater` | Walk on water (on foot) | off | 0.10.0 |
+| `explosiveAmmo` | Explosive bullets (aimed target) | off | 0.6.0 |
+| `oneShot` | One-shot kills (aimed target) | off | 0.6.0 |
+| `infAmmo` | Infinite ammo (no reload) | off | 0.6.0 |
+| `vehGod` | Indestructible (vehicle) | off | 0.6.0 |
+| `vehAutoRepair` | Auto repair | off | 0.6.0 |
+| `seatbelt` | Seatbelt (never fall off) | off | 0.6.0 |
+| `vehInvisible` | Invisible vehicle | off | 0.6.0 |
+| `enterSpawned` | Put me in spawned vehicles | on | 0.6.0 |
+| `holdWeather` | Keep this weather | off | 0.6.0 |
+| `noCops` | No random police | off | 0.6.0 |
+| `noTrains` | No random trains | off | 0.6.0 |
+| `noBoats` | No random boats | off | 0.6.0 |
+| `fleePeds` | Pedestrians flee | off | 0.6.0 |
+| `showCoords` | Show position | off | 0.6.0 |
+| `showSpeed` | Speedometer | off | 0.6.0 |
+| `saveWarning` | Warn when a save starts with mods on | on | 0.24.0 |
+
+Choices:
+
+| Key | Item | Options | Default | Since |
+|---|---|---|---|---|
+| `regen` | Health regeneration | 0 Normal, 1 Off, 2 x2, 3 x5, 4 x10 | 0 | 0.14.0 |
+| `gunMode` | Gun mode | 0 Normal, 1 Delete, 2 Push, 3 Freeze, 4 Set on fire, 5 Teleport to | 0 | 0.14.0 |
+| `runRate` | Run speed | 0 x1.25, 1 x1.5, 2 x2, 3 x2.5, 4 x3 | 2 | 0.6.0 |
+| `wanted` | Wanted level to set | 0 to 5, the level itself | 0 | 0.6.0 |
+| `power` | Engine power | 0 x1, 1 x2, 2 x5, 3 x10, 4 x25, 5 x50 | 0 | 0.6.0 |
+| `weather` | Weather | 0 Sunny, 1 Clear, 2 High pressure, 3 Mixed, 4 Fog, 5 Heavy fog, 6 Heavy rain, 7 Thunderstorm, 8 Lightning, 9 Tropical storm, 10 Hurricane | 0 | 0.6.0 |
+| `rain` | Rain | 0 none, 1 0.25, 2 0.5, 3 1 | 0 | 0.6.0 |
+| `wind` | Wind speed | 0 0 m/s, 1 3 m/s, 2 8 m/s, 3 12 m/s | 0 | 0.6.0 |
+| `accent` | Accent | 0 Pink, 1 Orange, 2 Teal, 3 Green, 4 Purple, 5 Red | 0 | 0.12.0 |
+| `layout` | Layout | 0 Left, 1 Right, 2 Centre, 3 Compact, 4 Sidebar | 0 | 0.12.0 |
+| `traffic` | Traffic | 0 x0, 1 x0.25, 2 x0.5, 3 x0.75, 4 x1, 5 x1.5, 6 x2 | 4 | 0.6.0 |
+| `peds` | Pedestrians (how many) | 0 x0, 1 x0.25, 2 x0.5, 3 x0.75, 4 x1, 5 x1.5, 6 x2 | 4 | 0.6.0 |
+| `gravity` | Gravity | 0 Normal, 1 Low, 2 Very low, 3 None | 0 | 0.6.0 |
+
+Up to 0.11 the Time page's three settings were `[menu]` lines: `clockFrozen`, `clockSync` and `timeScale`. ViceMenu
+moves them once into `scripts\time\store.json`, if that file isn't there yet. The next save leaves them out.
+
+Three more lines are saved besides `[menu]`:
+
+- `[spawn]` `favourites` and `[spawn]` `recent` (since 0.6.0): spawn model keys in hex, joined with commas. Up to 100 favourites
+  and 20 recent ones.
+- `[favourites]` `items` (since 0.12.0): the options you made favourites, by their English names, joined with `|`. These are the
+  same names the `[hotkeys]` lines use. Up to 50. An option that is gone is left out.
 
 A `ViceMenu.ini` from 0.6 works without changes. Its keys stay the way they were, and the second keys get the
 defaults above. The pad's buttons are fixed. A `ViceMenu.ini` from 0.7 works too. Its three `[positions]` slots
@@ -505,12 +597,16 @@ the way the game names them. Log lines stay in English.
 ## Update check
 
 It's off unless you say yes. The first time you open the menu, it asks "Check for new versions at start?" with Yes
-and No. That's when `ViceMenu.ini` has no `checkUpdates` line. The answer goes in the ini and it doesn't ask again.
-If you press Back it stays unanswered, and it asks again at the next start. You can change the answer later in Misc.
+and No. The answer goes in `ViceHook.ini` (`[updates]` `check`), so Kerosene and other menus share it, and the menu
+doesn't ask again. If you press Back it stays unanswered, and it asks again at the next start. You can change the
+answer later in Misc. An answer from before, in `ViceMenu.ini`'s old `checkUpdates` line, is taken over once.
 
-If you said yes, ViceMenu asks GitHub's API for the latest release once per start. The request is
-`GET https://api.github.com/repos/0x000NULL/vicehook/releases/latest` with User-Agent `ViceHook`. Nothing else is
-sent. It shows a notice when there's a newer ViceHook. If the check fails it stays quiet, with one line in the log.
+If you said yes, ViceHook asks GitHub's API for the latest release once per start. The request is
+`GET https://api.github.com/repos/0x000NULL/vicehook/releases/latest` with User-Agent `ViceHook`. It asks the same of
+each plugin whose manifest names its releases (docs/PLUGINS.md). Nothing else is sent, and nothing is downloaded.
+ViceHook shows a notice when there's a newer ViceHook or plugin. Misc > Updates lists what it found: each newer
+release with its file and that file's SHA-256, so you can check the file before you install it. Check now asks again,
+at most once a minute. With the check off, the page says so and nothing goes online.
 
 ## Notes
 

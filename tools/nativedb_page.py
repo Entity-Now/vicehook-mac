@@ -16,6 +16,8 @@ from collections import Counter
 from datetime import date
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import nativenames  # noqa: E402
 SRC = pathlib.Path(os.environ.get("VICEHOOK_NATIVES") or ROOT / "data" / "natives-1794606036.json")  # newbuild.ps1 sets it
 SITE = "https://projects.ethanaldrich.net"
 URL = SITE + "/vicehook/natives.html"
@@ -73,7 +75,8 @@ ul.ns {{ columns: 14rem; padding-left: 1.2rem; font-size: 14px; }}
 mods.</p>
 
 <label for="q" class="dim">Search by name (<code>set_entity_health</code>, <code>ENTITY::</code>) or hash
-(<code>0x742054EA53D89812</code>, or part of one)</label>
+(<code>0x742054EA53D89812</code>, or part of one). A link to one native:
+<code>natives.html#ENTITY::GET_ENTITY_COORDS</code>.</label>
 <input id="q" type="search" autocomplete="off" spellcheck="false" autofocus placeholder="Name or hash">
 <p id="status" class="dim" aria-live="polite">{count_text} natives</p>
 <table>
@@ -97,19 +100,25 @@ mods.</p>
 <script>
 const q = document.getElementById("q"), status = document.getElementById("status");
 const rows = [...document.getElementById("rows").rows].map(r => [r, r.cells[0].textContent.toUpperCase(), r.cells[1].textContent.slice(2)]);
-function show() {{
+function show(exact) {{
   const s = q.value.trim().toUpperCase(), h = s.replace(/^0X/, "");
   const byHash = h !== "" && /^[0-9A-F]+$/.test(h);
-  let n = 0;
+  // A link (natives.html#ENTITY::GET_ENTITY_COORDS, #GET_ENTITY_COORDS or #0x...) shows that one native when it
+  // names one exactly; typing in the box always searches.
+  const one = exact && rows.some(([, name, hash]) => name === s || name.endsWith("::" + s) || hash === h);
+  let n = 0, first = null;
   for (const [r, name, hash] of rows) {{
-    const hit = !s || name.includes(s) || (byHash && hash.includes(h));
+    const hit = !s || (one ? name === s || name.endsWith("::" + s) || hash === h
+                           : name.includes(s) || (byHash && hash.includes(h)));
     r.hidden = !hit;
     n += hit;
+    if (hit && !first) first = r;
   }}
   status.textContent = s ? n.toLocaleString("en") + " of " + rows.length.toLocaleString("en") + " match"
                          : rows.length.toLocaleString("en") + " natives";
+  if (one && first) first.scrollIntoView({{block: "center"}});
 }}
-function fromHash() {{ q.value = decodeURIComponent(location.hash.slice(1)); show(); }}
+function fromHash() {{ q.value = decodeURIComponent(location.hash.slice(1)); show(true); }}
 q.addEventListener("input", () => {{
   show();
   history.replaceState(null, "", q.value.trim() ? "#" + encodeURIComponent(q.value.trim()) : location.pathname);
@@ -153,9 +162,11 @@ def faq(count, named, bound_note, verified):
 
 
 def build(db, when):
-    natives = db["natives"]
+    overlay = nativenames.load()
+    natives, _ = nativenames.apply(db["natives"], overlay, db["build"]["pe_timestamp"])
+    ours = {e["name"]: nativenames.evidence_line(e).replace("`", "") for e in overlay["names"]}  # ViceHook's own names show how they were checked
     data = sorted(((v["namespace"], name, v["id"][2:].upper(), ", ".join(v["params"]), v["ret"] or "void",
-                    v["confidence"]) for name, v in natives.items()))
+                    v["confidence"] + (" (" + ours[name] + ")" if name in ours and name in natives else "")) for name, v in natives.items()))
     count = len(data)
     named = sum(1 for d in data if not d[1].startswith("_0x"))
     verified = sum(1 for d in data if d[5].startswith("verified"))

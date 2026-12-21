@@ -41,6 +41,12 @@ vh.draw = {}
 vh.ui = {}
 vh.json = {}
 vh.store = {}
+vh.audio = {}
+vh.hud = {}
+vh.anim = {}
+vh.phone = {}
+vh.pause = {}
+vh.alert = {}
 
 ---@param name vh.NativeName|integer
 ---@return any
@@ -100,6 +106,121 @@ function vh.session() end
 function vh.text_width(text, size) end
 ---@return integer?
 function vh.texture(name) end
+---A small square picture of a vehicle or a weapon, from the game's own files (kind "vehicle" or "weapon", key as catalogGet
+---gives it, size 16 to 1024, 256 by default): a texture id for vh.draw.image, or nil and "pending" while it is made (the first
+---call starts it, ask again on a later frame), or nil and the reason, or "needs a newer ViceHook". Needs vicerpf 0.8.0 or newer.
+---@param kind "vehicle"|"weapon"
+---@param key string
+---@param size? integer
+---@return integer?, string?
+function vh.thumb(kind, key, size) end
+---Puts a layer of the mod's own (vh.layer_begin) on the in-game phone's own screen, drawn while the phone is open, over what the
+---game draws there. The screen is 512 x 1024 pixels: the layer's x and y run 0 to 1 across and down it. One at a time, the last to
+---show wins. nil and a reason for a layer that isn't the mod's, when the phone can't be drawn on here, or "needs a newer ViceHook".
+---@param layer integer
+---@return boolean?, string?
+function vh.phone.show(layer) end
+---Gives the game's own screen back. false when this mod's layer isn't the phone's screen.
+---@return boolean
+function vh.phone.hide() end
+---Whether the phone is open now. The first call starts the looking: false until the phone has been seen. false without it in this ViceHook.
+---@return boolean
+function vh.phone.is_open() end
+---The screen's size in pixels: {w = 512, h = 1024}.
+---@return {w: integer, h: integer}
+function vh.phone.screen() end
+---The ids of the game's own tiles on the phone's home screen, as last seen (the joaat of names such as "camera" and "settings"; tiles a mod added
+---with vh.phone_app_add are left out). {} until the phone has been opened, and in a game build whose phone ViceHook doesn't know. The first call
+---starts the looking. nil and a reason without it in this ViceHook.
+---@return integer[]?, string?
+function vh.phone.home_apps() end
+---The game's tiles on the phone's home screen, as last seen, each {id = n, badge = bool}, in the order of vh.phone.home_apps. badge is the red
+---notification dot on a tile (a new text, fitness or social media notice). {} until the phone has been opened. The first call starts the
+---looking, as home_apps. nil and a reason without it in this ViceHook.
+---@return {id: integer, badge: boolean}[]?, string?
+function vh.phone.home_status() end
+---Since next. The player's text message threads from the game's own store (what the phone's Messages app shows), each
+---{thread = hash, messages = n, newest = key, unread = n}. A message's key is its text label; unread is nil when the read state
+---can't be read. {} when none can be read (a game build whose store ViceHook
+---doesn't know, or before the story has loaded it). Newest first, the app's order. nil and a reason without it in this ViceHook.
+---@return {thread: integer, messages: integer, newest: integer, unread: integer?}[]?, string?
+function vh.phone.threads() end
+---Since next. A thread's message keys, oldest first (each a text label). nil and "no such thread", or a reason without it in this ViceHook.
+---@param thread integer
+---@return integer[]?, string?
+function vh.phone.messages(thread) end
+---Since next. A message's state: read, its reply ("waiting" for an answer, "replied", "none") and the choice picked (1 to 3, nil for none), with
+---flags, the word the game keeps. nil and "no such message", or a reason without it in this ViceHook.
+---@param key integer
+---@return {read: boolean, reply: "none"|"waiting"|"replied", choice: integer?, flags: integer}?, string?
+function vh.phone.message_state(key) end
+---Answers the phone's wallpaper with a picture of the mod's: a texture of a dictionary the game or the mod streams, as vh.ui_picture_swap.
+---One mod holds it at a time, and a mod's close, reload or turn-off gives it back. true, false when the picture can't be found, or nil and a reason.
+---@param dictionary string
+---@param texture string
+---@return boolean?, string?
+function vh.phone.wallpaper_set(dictionary, texture) end
+---Gives the phone's own wallpaper back. false when this mod doesn't hold the swap (another mod swapped it since, or it never did).
+---@return boolean
+function vh.phone.wallpaper_restore() end
+---A snapshot of the phone: open (the phone's screen was drawn in the last moments), focused_app (the tile that last had focus on the home screen, nil
+---for none), focused_slot (its place in vh.phone.home_apps, counting from 1, nil when it is not one of the game's tiles), focused_kind ("stock_app" for
+---one of the game's tiles, "mod_app" for a tile a mod added with vh.phone_app_add, "none") and generation (a number that changes when the home grid
+---is rebuilt, as the phone is opened again, or a tile's badge comes or goes). Before the phone has been opened: open false, nothing focused. The first
+---call starts the looking, as home_apps. nil and a reason without it in this ViceHook.
+---@return {open: boolean, focused_app: integer?, focused_slot: integer?, focused_kind: string, generation: integer}?, string?
+function vh.phone.state() end
+---The app id of the tile that last had focus on the phone's home screen (it stays on it while the phone is in an app), nil when none has been seen. The first call starts the looking, and from then
+---on the event "phone_select" (vh.on) carries {focused = id, item = n, home = bool} each time the player chooses an item of the phone.
+---@return integer?, string?
+function vh.phone.selected_app() end
+---A row of the mod's own in the game's pause menu, below Settings. Picking it opens the game's alert page with LABEL (1 to 127 bytes) as its heading and TEXT (nil for none,
+---up to 511 bytes) as its body, and calls FN(id) on the host's next tick, after the pause menu closes. FN may be nil. At most 2 rows per mod. Add it when the mod loads: a row
+---shows the next time the game reads the pause menu's layout. Its id, or nil and a reason. The mod's rows go when it unloads or reloads.
+---@param label string
+---@param text string?
+---@param fn fun(id: integer)?
+---@return integer?, string?
+function vh.pause.row_add(label, text, fn) end
+---Takes one of the mod's pause rows out: true when it did, false for an id that is not one of this mod's.
+---@param id integer
+---@return boolean
+function vh.pause.row_remove(id) end
+---Where one of the mod's rows is: ready, in_list, focused, opened (how often it was picked) and page_open. nil and a reason for another id, or without the export.
+---@param id integer
+---@return {ready: boolean, in_list: boolean, focused: boolean, opened: integer, page_open: boolean}?, string?
+function vh.pause.row_state(id) end
+---A pick of the mod's row goes on to the game (it opens Settings, the row is a copy of it) when ON is true, and opens the row's page when false (the start). The row's fn runs on the host's tick, after the pick, so this holds from the next pick on. true, or nil and a reason for another id or without the export.
+---@param id integer
+---@param on boolean
+---@return boolean?, string?
+function vh.pause.row_pass(id, on) end
+---The game's alert page with text of the mod's own: HEADING (1 to 127 bytes), BODY (1 to 4095 bytes, line breaks allowed) and BUTTONS, 1 to 4 strings of 1 to 63 bytes, with no line break
+---(nil: one Back button). Its id, or nil and a reason. A mod can have 4 pages open or unread at once, and 8 are open from every plugin. A press closes the page; see vh.alert.poll. The mod's pages go when it unloads or reloads.
+---@param heading string
+---@param body string
+---@param buttons string[]?
+---@return integer?, string?
+function vh.alert.open(heading, body, buttons) end
+---Changes a page. A nil HEADING or BUTTONS keeps what the page has. Shows the page again if a press closed it. true, or nil and a reason (another mod's id, an empty text).
+---@param id integer
+---@param heading string?
+---@param body string
+---@param buttons string[]?
+---@return boolean?, string?
+function vh.alert.update(id, heading, body, buttons) end
+---The slot of the last press, 1 to 4 in the order of the buttons, 0 for none. Reading it clears it. It shows on the mod's next call: nothing runs when the player presses. nil and "no such page" for an id that is closed or not this mod's.
+---@param id integer
+---@return integer?, string?
+function vh.alert.poll(id) end
+---Where a page is: open (the game still shows it) and pressed (a press waits for vh.alert.poll). nil and "no such page" for any other id, and for a page that another open took over: it reads as gone.
+---@param id integer
+---@return {open: boolean, pressed: boolean}?, string?
+function vh.alert.state(id) end
+---Takes a page away: true when it did, false and a reason for an id that is not one of this mod's pages or already closed.
+---@param id integer
+---@return boolean, string?
+function vh.alert.close(id) end
 ---@return boolean
 function vh.key_down(key) end
 ---@return boolean
@@ -112,6 +233,16 @@ function vh.pad() end
 function vh.mouse() end
 ---@param what "keyboard"|"pad"|string
 function vh.block_input(what) end
+---The mod's window or menu takes input over whatever is open under it, until vh.input_owner_close. Only the owner on
+---top gets input; block is what the game loses meanwhile ("keyboard", "pad" and "mouse" with commas between).
+---@param name string
+---@param block? string
+---@return integer? owner, string? why
+function vh.input_owner(name, block) end
+---@return boolean
+function vh.input_owner_close(owner) end
+---@return boolean
+function vh.input_is_top(owner) end
 ---@return integer
 function vh.after(ms, fn) end
 ---@return integer
@@ -135,8 +266,9 @@ function vh.import(folder) end
 function vh.buffer(size) end
 ---@return boolean
 function vh.has(name) end
+---@param exact boolean? true: case kept (VISE's joaat_lit)
 ---@return integer
-function vh.joaat(text) end
+function vh.joaat(text, exact) end
 ---@return integer
 function vh.model_hash(name) end
 function vh.keep(name, value) end
@@ -152,6 +284,16 @@ function vh.marker_move(id, pos) end
 function vh.marker_remove(id) end
 ---@return boolean
 function vh.marker_name(id, label) end
+---@param sprite integer|string
+---@return boolean
+function vh.marker_sprite(id, sprite) end
+---@param colour? integer|"red"|"green"|"light_blue"|"yellow"|"gold"|"orange"|"purple"|"pink"|"white"|"grey"
+---@return boolean
+function vh.marker_colour(id, colour) end
+---@return boolean
+function vh.marker_scale(id, scale) end
+---@return {style: integer, sprite: integer, category: integer, scale: number}?
+function vh.marker_info(id) end
 ---@return boolean
 function vh.phone_app_add(id, icon) end
 ---@return boolean
@@ -170,17 +312,103 @@ function vh.hold_saves(ms) end
 function vh.autosave_running() end
 ---@return boolean
 function vh.give_weapon(ped, weapon) end
+---Puts an item of the mod's own in the player's weapon wheel, by name or hash (a weapon copy the mod's catalogue adds). From then on ViceHook gives it again whenever
+---the game takes it away, as it does at the session start, until `vh.wheel_item_remove` or the mod's reload. true when the wheel has it. nil and a reason in a
+---ViceHook without it (since next).
+---@param item integer|string
+---@return boolean? ok
+---@return string? why
+function vh.wheel_item_add(item) end
+---Takes an item `vh.wheel_item_add` put in the weapon wheel out again. An item the player had before stays. false when it wasn't added. nil and a reason in a ViceHook
+---without it (since next).
+---@param item integer|string
+---@return boolean? ok
+---@return string? why
+function vh.wheel_item_remove(item) end
+---Whether the player's weapon wheel has the item now. nil and a reason in a ViceHook without it (since next).
+---@param item integer|string
+---@return boolean? has
+---@return string? why
+function vh.wheel_item_has(item) end
+---What a ped wears, piece by piece: a list of {item = hash, category = hash}. nil and a reason when ViceHook can't tell for this ped or
+---build, or doesn't have it (since 0.28.0).
+---@param ped integer
+---@return table[]? pieces
+---@return string? why
+function vh.ped_worn(ped) end
+---What a ped wears with each piece's asset key: a list of {item = hash, category = hash, key = string}, in the order of `vh.ped_worn`. The
+---key is the 12 bytes the game's own key builder makes for the piece on this ped's body from its item and pack (the high nibble of its byte 8, counting from 0, is the gender). It is absent for a piece the builder has no version of for that body. It is the key
+---the game's asset requests and its equip command for one piece take; the equip command also wants the piece's asset requested first. nil and a reason as for `vh.ped_worn` (since next).
+---@param ped integer
+---@return table[]? pieces
+---@return string? why
+function vh.ped_worn_keys(ped) end
+---Puts a piece on a ped by its key (from `vh.ped_worn_keys`, a 12-byte string), as the game's own equip does: it asks the game to load the
+---piece, waits up to 6 s, then equips it. true when the ped wears the piece afterwards (also when it already did), false for a key that isn't
+---one, a piece the game doesn't load or put on, or no ped. nil and a reason without that in this ViceHook (since next).
+---@param ped integer
+---@param key string
+---@return boolean? worn
+---@return string? why
+function vh.ped_worn_equip(ped, key) end
+---Takes one piece off a ped by its item (a hash or a name). true when it is gone, false when the ped doesn't wear it or the game kept it.
+---@param ped integer
+---@param item integer|string
+---@return boolean? gone
+---@return string? why
+function vh.ped_worn_remove(ped, item) end
+---Takes every piece of 1 to 64 categories (hashes or names) off a ped. true when they are gone, false when the ped wears none of them
+---or the game kept them.
+---@param ped integer
+---@param categories (integer|string)[]
+---@return boolean? gone
+---@return string? why
+function vh.ped_worn_remove_categories(ped, categories) end
+---A ped's body controls: a list of {id = hash, value = number}, the id being the joaat of the control's name. nil and a reason when
+---ViceHook can't tell for this ped or build, or doesn't have it (since 0.28.1).
+---@param ped integer
+---@return table[]? controls
+---@return string? why
+function vh.ped_body(ped) end
+---Sets one body control of a ped by its id (a hash or a name), through the game's own setter. true when the control reads back as set,
+---false when the ped has no such control or the game kept another value. The value is a number from -10 to 10.
+---@param ped integer
+---@param id integer|string
+---@param value number
+---@return boolean? ok
+---@return string? why
+function vh.ped_body_set(ped, id, value) end
 ---@return string?
 function vh.mem_read(address, size) end
 ---@return integer
 function vh.game_base() end
+---@param reset "reset"?
 ---@return number avg, number most
-function vh.perf() end
+function vh.perf(reset) end
 function vh.draw.rect(x, y, w, h, color) end
 function vh.draw.line(x1, y1, x2, y2, width, color) end
 function vh.draw.poly(points, color) end
 function vh.draw.text(text, x, y, size, color, align, font) end
 function vh.draw.image(texture, x, y, w, h, opacity) end
+---Text in a style from vh.text_style, in the box x, y, w, h (0 to 1 of the window; w 0: no box, h 0: no height limit).
+function vh.draw.text_styled(text, x, y, w, h, style) end
+---Adds a layer from vh.layer_begin to this frame, moved dx, dy (0 to 1 of the window).
+function vh.draw.layer(layer, dx, dy) end
+---The game's picture blurred in the rectangle (strength a fraction of the window's height, 0 to 1), then tint (0xRRGGBBAA)
+---over it. The blur needs ViceHook.ini [overlay] in_frame=1; in the overlay's window only the tint shows.
+function vh.draw.blur(x, y, w, h, strength, tint) end
+---A rectangle filled with a fade from `from` to `to` (0xRRGGBBAA), top to bottom, or left to right when `across` is true.
+---`radius` rounds the corners and `line`, when over 0, draws only the outline that wide (fractions of the window's height).
+---@param across boolean?
+---@param radius number?
+---@param line number?
+function vh.draw.gradient(x, y, w, h, from, to, across, radius, line) end
+---vh.draw.text_styled in one of the game's own fonts ("pricedown"), from vh.game_atlas_sdf(font): nothing until it's made.
+function vh.draw.game_text(font, text, x, y, w, h, style) end
+function vh.draw.image_part(texture, sx, sy, sw, sh, x, y, w, h, opacity) end
+---Part of a distance field picture (from vh.game_atlas_sdf) drawn sharp at any size, in the colour rgba (0xRRGGBBAA).
+---spread is the table's own, in the picture's pixels.
+function vh.draw.image_part_sdf(texture, sx, sy, sw, sh, x, y, w, h, rgba, spread) end
 ---@param list {key: string, label: string, default: any, options: any[]?, min: number?, max: number?, step: number?}[]
 ---@param on_change fun(key: string, value: any)?
 ---@return table<string, any> values
@@ -210,5 +438,403 @@ function vh.json.decode(text) end
 function vh.store.get(key, default) end
 function vh.store.set(key, value) end
 function vh.store.delete(key) end
-
+---Plays a sound file from the mod's folder (WAV, MP3, AAC, FLAC, WMA). opts: {volume = 0..1, loop = bool}.
+---@param name string
+---@param opts? {volume?: number, loop?: boolean}
+---@return integer?, string?
+function vh.audio.play(name, opts) end
+---Plays it at a place in the world: quieter with distance from the camera, silent past range metres (30 by default).
+---@param name string
+---@param pos vh.Vector
+---@param range? number
+---@param opts? {volume?: number, loop?: boolean}
+---@return integer?, string?
+function vh.audio.play_at(name, pos, range, opts) end
+---@return boolean
+function vh.audio.stop(id) end
+---@param volume number 0 to 1
+---@return boolean
+function vh.audio.volume(id, volume) end
+---The game's own objective line with your words for seconds (0 keeps it up); false when the game shows its own.
+---@return boolean
+function vh.hud.objective(text, seconds) end
+function vh.hud.objective_clear() end
+---@return string
+function vh.hud.objective_text() end
+---@return integer?
+function vh.hud.hint(body, title, seconds) end
+---@return integer?
+function vh.hud.subtitle(text, seconds) end
+---@return integer?
+function vh.hud.tip(text, seconds) end
+---@return integer?
+function vh.hud.toast(text, seconds) end
+---A button prompt (A, or E on the keyboard) with your label, until vh.hud.clear(id, "prompt").
+---@return integer?
+function vh.hud.prompt(text) end
+---@return boolean
+function vh.hud.pressed(id) end
+---Up to 4 prompts at once (A, B, X, Y) and a title as a hint, until vh.hud.clear(id, "choices").
+---@param choices string[]
+---@param title string?
+---@return integer?
+function vh.hud.choices(choices, title) end
+---The place in the list of the choice pressed this frame, or nil.
+---@return integer?
+function vh.hud.chosen(id) end
+---@param kind "hint"|"subtitle"|"tip"|"toast"|"prompt"|"choices"
+function vh.hud.clear(id, kind) end
+
+---Runs FN(reason) before the mod closes for a reload ("reload"), or when ViceLua stands aside ("shutdown"). Newest first.
+---@param fn fun(reason: "reload"|"shutdown")
+function vh.on_unload(fn) end
+---@return "windows"|"linux"
+function vh.platform() end
+---@return {mods: integer, running: integer, frame_fns: integer, timers: integer, handlers: integer, memory: integer, memory_cap: integer}
+function vh.stats() end
+---Every running mod that exports something, by folder: the names it exports.
+---@return table<string, string[]>
+function vh.imports() end
+---@param name vh.NativeName
+---@return integer?
+function vh.native_id(name) end
+---Text in the game's memory up to its first 0 byte, at most 4,096 bytes; nil when it can't be read.
+---@return string?
+function vh.mem_string(address) end
+---Stops every timer of this mod.
+---@return integer stopped
+function vh.cancel_all() end
+---A font from a .ttf, .otf or .ttc file in the mod's folder, or one installed in Windows by name, for vh.draw.text.
+---@param weight integer? 1 to 999, 0 the font's own
+---@param italic boolean?
+---@return integer?
+function vh.font(file_or_family, weight, italic) end
+---A picture from w x h premultiplied BGRA pixels (w*h*4 bytes), for vh.draw.image. With TEXTURE, new pixels for it.
+---@param data string|vh.Buffer
+---@param texture integer?
+---@return integer?
+function vh.pixels(data, w, h, texture) end
+---The game window's size in pixels.
+---@return integer? w, integer? h
+function vh.screen() end
+---The text the game shows for a label (a hash or its name), up to 511 bytes, until vh.text_label_clear or the mod closes.
+---@return boolean
+function vh.text_label(label, text) end
+function vh.text_label_clear(label) end
+---What the game would show for a label now (yours or its own); nil when it has no such label.
+---@return string?
+function vh.text_label_get(label) end
+---@param var string|integer
+---@return number?
+function vh.timecycle_var(var) end
+---@param var string|integer
+---@return boolean
+function vh.timecycle_var_set(var, value) end
+---@param var? string|integer
+---@return boolean
+function vh.timecycle_var_clear(var) end
+---@param keys integer[]
+---@param label string?
+---@return integer? id
+---@return string conflicts_or_why
+function vh.input_claim(keys, label) end
+---With an owner, tags the entity as the owner's (a name up to 64 bytes; "" takes the tag off) and says whether it could;
+---without, reads its tag (nil for none). Other mods and cleanup tools read it to leave the entity alone or ask first.
+---@param owner? string
+---@return string|boolean|nil
+function vh.entity_owner(entity, owner) end
+---The entities an owner tagged, or every tagged entity.
+---@param owner? string
+---@return any[]
+function vh.entities_owned(owner) end
+---@param id integer
+---@return boolean
+function vh.input_release(id) end
+---@return string
+function vh.input_claims() end
+---@param entity integer? nil for a field of the world, such as "weather.snow_level"
+---@param name string
+---@return number? value
+---@return string? why
+function vh.game_field(entity, name) end
+---@param entity integer? nil for a field of the world
+---@param name string
+---@param value number
+---@return boolean
+function vh.game_field_set(entity, name, value) end
+---@param name string
+---@return boolean confirmed
+---@return string what_or_why
+function vh.game_field_info(name) end
+---Turns a bone on top of its animation, X then Y then Z degrees about its own axes, every frame, until cleared.
+---A bone is its tag or its name ("SKEL_HEAD"). nil and a reason without that in this ViceHook.
+---@param bone string|integer
+---@return boolean?, string?
+function vh.bone_rotation(ped, bone, x, y, z) end
+---Gives back one of this mod's bones, or with no bone all of its own on that ped.
+---@param bone? string|integer
+---@return boolean
+function vh.bone_rotation_clear(ped, bone) end
+---Moves and scales a bone on top of its animation, every frame, until cleared: `(tx, ty, tz)` metres are added to its place in its parent's
+---frame and its scale is multiplied by `(sx, sy, sz)`; the bones under it follow. An offset is at most 1 m each way and a scale 0.1 to 4:
+---false for more, for a bone the ped hasn't, or for 64 bones changed already. A bone is its tag or its name ("SKEL_HEAD"). A bone's turn
+---(`vh.bone_rotation`) and its transform are separate. nil and a reason without that in this ViceHook (since 0.28.1).
+---@param bone string|integer
+---@return boolean?, string?
+function vh.bone_transform(ped, bone, tx, ty, tz, sx, sy, sz) end
+---Gives back the transform of one of this mod's bones, or with no bone all of its own on that ped (its turns stay).
+---@param bone? string|integer
+---@return boolean
+function vh.bone_transform_clear(ped, bone) end
+---The on-foot camera's view: 0 third person, 2 first person. nil and a reason when the game's camera isn't caught yet (the first call starts
+---catching it: ask again in a few frames), when this game build isn't known or another mod has changed the game's camera call, or without
+---that in this ViceHook (since next).
+---@return integer? view
+---@return string? why
+function vh.camera_view_mode() end
+---Asks for the on-foot view every frame until given back: 0 third person, 2 first person, -1 gives it back (the view goes to third person first).
+---The mod's request is given back when it closes or reloads. false when ViceHook refuses (see `vh.camera_view_mode`'s reasons).
+---@param mode integer
+---@return boolean? ok
+---@return string? why
+function vh.camera_view_mode_set(mode) end
+---A weapon type's aim number by the weapon (its hash or name, as `vh.give_weapon` takes it) and the stat: `"accuracy_spread"`,
+---`"recoil_accuracy_max"`, `"recoil_error_time"` or `"recoil_recovery_rate"`. nil and a reason for no such weapon or stat or without that in
+---this ViceHook (since next).
+---@param weapon integer|string
+---@param stat string
+---@return number? value
+---@return string? why
+function vh.weapon_stat(weapon, stat) end
+---Sets one of them, 0 to 100. THE NUMBER BELONGS TO THE WEAPON TYPE: the change is for everyone who holds that weapon, until `vh.weapon_stat_clear`
+---or the mod closes or reloads (the game's own value is kept from the first change). It takes effect on the next shot. true when it reads back.
+---@param weapon integer|string
+---@param stat string
+---@param value number
+---@return boolean? ok
+---@return string? why
+function vh.weapon_stat_set(weapon, stat, value) end
+---Gives back one of this mod's stats of a weapon, or with no stat all of its own of that weapon. false for one it never set.
+---@param weapon integer|string
+---@param stat? string
+---@return boolean
+function vh.weapon_stat_clear(weapon, stat) end
+---The weapons a ped has out on it, each with the ammo the game keeps for it: `weapon` (the hash, as `vh.give_weapon` takes it), `magazine_size`, `rounds` in the
+---magazine and `total` (the magazine and the spare rounds: the HUD shows rounds / total - rounds). Only a weapon the game has an object for is listed. nil and a
+---reason when it can't tell (not a ped, a game build ViceHook doesn't know) or in a ViceHook without it (since next).
+---@param ped integer
+---@return {weapon: integer, magazine_size: integer, rounds: integer, total: integer}[]? list
+---@return string? why
+function vh.ped_ammo(ped) end
+---Sets one weapon's rounds in the magazine and total, 0 <= rounds <= total <= 100000 (anything else is an error). true when both read back, false for a weapon the ped
+---has no object of or a value that changed meanwhile.
+---@param ped integer
+---@param weapon integer|string
+---@param rounds integer
+---@param total integer
+---@return boolean? ok
+---@return string? why
+function vh.ped_ammo_set(ped, weapon, rounds, total) end
+---A short gas or brake input for a car, through the game's own driver input path: `pedal` is `"gas"` or `"brake"`, `value` 0 to 1, `ms` how long it lasts, 1 to 200 (default 55). It replaces what the
+---driver is doing with that pedal for that long, so to hold a pedal call it again each frame. true when the game took it, false for a vehicle with no control component. nil and a reason in a ViceHook
+---without it (since next).
+---@param vehicle integer
+---@param pedal "gas"|"brake"
+---@param value number
+---@param ms? integer
+---@return boolean? ok
+---@return string? why
+function vh.vehicle_pedal(vehicle, pedal, value, ms) end
+---Gives the game an item it didn't have, as a copy of another item's info (since next): `new_key` is a name (hashed with vh.joaat) or the hash of the new item's id, `clone_key` the id of an item
+---the game has. The game's own lookup finds the new key afterwards, `vh.give_item` does not give the player such an item yet: the game turns the give down. It only makes the item known: its model, its place in the wardrobe and its price are not
+---set. true when the game's lookup finds it, false for a key the game already has, an item to copy it doesn't have or a game build ViceHook can't read, nil and a reason in a ViceHook without it. The
+---mod's items are taken out when it closes or reloads.
+---@param new_key integer|string
+---@param clone_key integer|string
+---@return boolean? ok
+---@return string? why
+function vh.item_info_add(new_key, clone_key) end
+---Takes out an item this mod made with `vh.item_info_add`. false for any other key. nil and a reason in a ViceHook without it (since next).
+---@param key integer|string
+---@return boolean? ok
+---@return string? why
+function vh.item_info_remove(key) end
+---Whether the game's own item lookup finds a key now: its own items and the ones `vh.item_info_add` made (since next). nil and a reason in a ViceHook without it.
+---@param key integer|string
+---@return boolean? found
+---@return string? why
+function vh.item_info_has(key) end
+---A tab of the mod's own in the game's Settings screen, after the stock tabs, with LABEL (1 to 63 bytes) on it. It shows the next time the Settings screen opens and has no rows yet:
+---the player can move to it and back out. At most 2 per mod, 4 from every plugin. Its id, or nil and a reason. The mod's tabs go when it unloads or reloads (since next).
+---This is not vh.settings, which makes the mod's own page in ViceMenu.
+---@param label string
+---@return integer?, string?
+function vh.settings_tab_add(label) end
+---Takes one of the mod's Settings tabs out: true when it did, false for an id that is not one of this mod's (since next).
+---@param id integer
+---@return boolean
+function vh.settings_tab_remove(id) end
+---What a car's wheels are doing, one table per wheel in the game's order (the front ones first on a car): `radius` in metres, `rotation_speed` in radians a second (times the radius it
+---is the car's speed over the ground), `load` the force the car presses on the wheel with in newtons, `drive_share` how much of the engine's drive the wheel gets (0 for none) and
+---`driven`. Read only. nil and a reason when it can't tell (not a vehicle, a game build ViceHook doesn't know) or in a ViceHook without it (since next).
+---@param vehicle integer
+---@return {radius: number, rotation_speed: number, load: number, drive_share: number, driven: boolean}[]? wheels
+---@return string? why
+function vh.vehicle_wheels(vehicle) end
+---The 8 characters on a car's license plate, like "AH3  76Y" (the two blanks in the middle sit under the plate's logo and are kept).
+---nil and "no plate yet" for a car made a moment ago, or "needs a newer ViceHook" without it in this ViceHook.
+---@return string?, string?
+function vh.vehicle_plate(vehicle) end
+---Gives a car's plate this text: 1 to 8 of A to Z, 0 to 9 and space (lower case is made upper, short text is padded with
+---spaces on the right). It only works right after vh.spawn_vehicle: the game draws the plate about a second later, and a
+---plate that is drawn is not changed, so this returns false. false too for text that isn't valid. nil and "needs a newer
+---ViceHook" without it in this ViceHook.
+---@param text string
+---@return boolean?, string?
+function vh.vehicle_plate_set(vehicle, text) end
+---The paint part of Paint SLOT (1 to 5) whose colour is nearest to RGB (a number 0xRRGGBB, or "#rrggbb"), without touching a car:
+---its part id, the colour it stands for (0xRRGGBB) and how far that is from RGB as CIE76 delta E (0 the same colour, about 2 the least
+---an eye tells apart, 100 black against white). This game has no custom RGB, only its palette's named colours (docs/PAINT.md has the
+---route to a colour of your own). nil and "slot is 1 to 5" for another slot, nil and "needs a newer ViceHook" without it.
+---@param slot integer
+---@param rgb integer|string
+---@return integer?, integer|string?, number?
+function vh.paint_nearest(slot, rgb) end
+---As vh.paint_nearest, and puts that part on the car (as vh.add_part does). Slot 1 colours the body; what the other slots colour
+---is not named. nil and the reason when the game would not put the part on this vehicle.
+---@param vehicle Entity
+---@param slot integer
+---@param rgb integer|string
+---@return integer?, integer|string?, number?
+function vh.vehicle_paint_nearest(vehicle, slot, rgb) end
+---Loads a texture dictionary the mod streams as a loose file (docs/PACKAGE.md): true once it is loaded; nil and "loading"
+---(call again on a later frame), "no such dictionary" or "needs a newer ViceHook".
+---@return boolean?, string?
+function vh.picture_dictionary(dictionary) end
+---A map sprite of the mod's own from a loaded dictionary's texture, for vh.marker_sprite. nil and the reason when it can't.
+---@return integer?, string?
+function vh.map_sprite(dictionary, texture) end
+---Answers one of the game's map sprites (its blip_ name or hash) with a texture of the mod's.
+---@param sprite string|integer
+---@return boolean?, string?
+function vh.map_sprite_swap(sprite, dictionary, texture) end
+---Gives back one of the mod's own map sprites, or with no sprite all of them.
+---@param sprite? string|integer
+---@return boolean
+function vh.map_sprite_restore(sprite) end
+---Answers one of the game's UI pictures (its name or name64 key, like a stock phone icon) with a texture of the mod's.
+---@param key string|integer
+---@return boolean?, string?
+function vh.ui_picture_swap(key, dictionary, texture) end
+---Gives back one of the mod's own UI pictures, or with no key all of them.
+---@param key? string|integer
+---@return boolean
+function vh.ui_picture_restore(key) end
+---@param item string|integer
+---@return integer?
+function vh.item_count(ped, item) end
+---@param award string|integer
+---@return integer?
+function vh.item_award(award) end
+---@param shop string|integer
+---@return {item: integer, category: integer}[]?
+function vh.shop_items(shop) end
+---@return boolean
+function vh.shop_item_add(shop, item, category) end
+---@return boolean
+function vh.shop_item_remove(shop, item, category) end
+---@return boolean
+function vh.shop_clear() end
+---@param type? "clip_dictionary"|integer
+---@return {name: string, hash: integer, type: integer, key: integer, index: integer, replaced: boolean, added: boolean}[]?, integer?
+function vh.stream_files(type, from, count) end
+---@alias vh.AtlasPlace {x: integer, y: integer, w: integer, h: integer, origin_x: number, origin_y: number, advance: number}
+---@class vh.TextStyleFields
+---@field size number? text height, 0 to 1 of the window's height (0.025)
+---@field font integer? 0 to 5 or a number from vh.font
+---@field color integer? 0xRRGGBBAA, the top colour with a gradient
+---@field gradient integer? the bottom colour of a top to bottom gradient
+---@field outline number? outline width, 0 to 1 of the window's height
+---@field outline_color integer?
+---@field shadow_x number?
+---@field shadow_y number?
+---@field shadow_blur number?
+---@field shadow_color integer?
+---@field tracking number? extra space after each letter, a fraction of the size
+---@field kerning boolean? false turns the font's kerning off
+---@field align integer? 0 left, 1 centre, 2 right
+---@field fit "line"|"wrap"|"shrink"?
+---@field line_spacing number? line height as a multiple of the font's
+---Records a layer: the mod's drawing until vh.layer_end goes into it, drawn again with vh.draw.layer. No layer: a new one.
+---@param layer? integer one of the mod's own, recorded again
+---@return integer? layer, string? why
+function vh.layer_begin(layer) end
+function vh.layer_end() end
+---Lets one of the mod's layers go; false for one that isn't the mod's.
+---@return boolean
+function vh.layer_free(layer) end
+---A style for vh.draw.text_styled and vh.draw.game_text, made once and kept.
+---@param fields vh.TextStyleFields
+---@return integer? style, string? why
+function vh.text_style(fields) end
+---@alias vh.Atlas {texture: integer, width: integer, height: integer, em: number, font: string?, size: integer?, sdf: boolean?, spread: number?, fonts: {name: string, ascent: number, descent: number}[], icons: string[]}
+---The game's font glyphs and button icons as one picture. With a size (8 to 512 px to the em), one at that size: of
+---every font and the icons (font nil or ""), or of one font alone.
+---@param font? string
+---@param size? integer
+---@return vh.Atlas?, string?
+function vh.game_atlas(font, size) end
+---The game's fonts as a distance field picture, sharp at any size with vh.draw.image_part_sdf: every font at 32 px to the em
+---(font nil or ""), or one font alone at 48. A table with sdf = true and spread; no icons.
+---@param font? string
+---@return vh.Atlas?, string?
+function vh.game_atlas_sdf(font) end
+---A glyph's place, in the atlas a table from vh.game_atlas or vh.game_atlas_sdf names (none: the default one).
+---@param ch string|integer
+---@param atlas? vh.Atlas
+---@return vh.AtlasPlace?
+function vh.game_atlas_glyph(font, ch, atlas) end
+---@param atlas? vh.Atlas
+---@return vh.AtlasPlace?
+function vh.game_atlas_icon(name, atlas) end
+---@return {node: integer, title: string, id: string, kind: string, chapter: integer, order: integer, self_start: boolean}[]
+function vh.missions() end
+---What is drawn after it shows only inside the box (0..1 of the window). vh.draw.clip() ends it. Boxes nest; one left
+---open is ended when the function returns.
+function vh.draw.clip(x, y, w, h) end
+---A box's outline, THICK a fraction of the window's height.
+function vh.draw.outline(x, y, w, h, thick, color) end
+---@return string[]
+function vh.store.keys() end
+function vh.store.clear() end
+---@return boolean
+function vh.audio.playing(id) end
+---@param at vh.Vector
+---@return boolean
+function vh.audio.move(id, at) end
+---A line across the window.
+function vh.ui.separator() end
+---The next widget goes in the right half of the row before it.
+function vh.ui.same_line() end
+---@param name "bg"|"bar"|"hot"|"accent"|"text"|"dim"|"box"
+function vh.ui.push_color(name, rgba) end
+---@param count integer?
+function vh.ui.pop_color(count) end
+---@return boolean
+function vh.anim.exists(dict) end
+---Asks the game to load the dictionary: true once it has.
+---@return boolean
+function vh.anim.request(dict) end
+---@return boolean
+function vh.anim.loaded(dict) end
+---@return boolean
+function vh.anim.release(dict) end
+---@param opts {loop: boolean?, blend_in: number?, blend_out: number?, duration: integer?}?
+---@return boolean ok, string? why
+function vh.anim.play(ped, dict, clip, opts) end
+---@return boolean
+function vh.anim.stop(ped, dict, clip, blend_out) end
+---@return boolean
+function vh.anim.playing(ped, dict, clip) end
+
 -- Every native vh.native takes by name (from natives.h).

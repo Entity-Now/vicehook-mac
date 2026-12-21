@@ -1,15 +1,26 @@
 # ViceHook: GTA VI script hook, .asi loader and trainer
 
-![ViceHook: script hook and .asi loader for GTA VI story mode, with a full cheat menu](assets/social-preview.png)
+![ViceHook: a script hook and mod menu for GTA VI story mode](assets/social-preview.png)
 
 [![Release](https://img.shields.io/github/v/release/0x000NULL/vicehook?color=ff3e9a)](https://github.com/0x000NULL/vicehook/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/0x000NULL/vicehook/total?color=2ee6d6)](https://github.com/0x000NULL/vicehook/releases)
 [![Build](https://github.com/0x000NULL/vicehook/actions/workflows/build.yml/badge.svg)](https://github.com/0x000NULL/vicehook/actions/workflows/build.yml)
 
+<p>
+<img src="assets/menu.png" width="49%" alt="ViceMenu open in the game">
+<img src="assets/spawn.png" width="49%" alt="ViceMenu's Spawn page">
+<img src="assets/lua.png" width="49%" alt="The Lua mods page, with Garage listed">
+<img src="assets/console.png" width="49%" alt="The ViceHook console">
+</p>
+
 [中文说明](README.zh-CN.md)
 
 ViceHook is a script hook for GTA VI. It does what Script Hook V does for GTA V. It loads `.asi` plugins and Lua mods
-into the game. It also comes with ViceMenu, a mod menu.
+into the game and gives plugin writers the game's natives. It also comes with ViceMenu, a mod menu.
+[Kerosene](https://github.com/ACDevkit/Kerosene) is built on it, and it runs plugins and scripts made for VISE.
+
+**Play:** [install](#install) (download, run `install.bat`, press F4). **Write a mod:** [Lua, no compiler](#lua-mods) or
+[a plugin](#writing-plugins). **What runs on it:** [docs/COMPAT.md](docs/COMPAT.md).
 
 It works on offline story mode only. The game build is Xbox Series v1.0.2.1 (`game_scarlett_master.exe`, PE timestamp
 `1794606036`). You run that build on a PC under an Xbox compatibility layer. Nothing in it touches online play.
@@ -25,18 +36,25 @@ what to do after that.
 
 ## Install
 
-1. Run the game under your layer once, then close it.
+1. Run the game once under your layer (larp, VODKA, darner or another VIctory-family layer), then close it.
 2. Download the [latest release](https://github.com/0x000NULL/vicehook/releases/latest) and unzip it.
-3. Run `install.bat`. It finds the mods folder for each layer on the PC. It copies `ViceHook.dll` and `ViceMenu.asi`
-   there.
-4. Start the game and press F4 to open ViceMenu. On a pad it's RB + d-pad right.
+3. Run `install.bat`. It finds the mods folder for each layer on the PC and copies `ViceHook.dll` there. It asks
+   which menu you want: Kerosene (press Enter), ViceMenu or none. Kerosene is downloaded from
+   [its latest release](https://github.com/ACDevkit/Kerosene/releases/latest) and checked first.
+4. Start the game and press F4 to open the menu.
+
+Lua mods run with Kerosene too, through `ViceLua.asi`, but their pages only show in ViceMenu. An update of a
+folder that already has ViceMenu keeps ViceMenu.
 
 To install by hand, copy `ViceHook.dll` and `ViceMenu.asi` into the layer's mods folder. For VIctory that's
 `%LOCALAPPDATA%\victory\mods`. Make the folder if it isn't there.
 
 On Linux, run `sh install.sh` in place of step 3. It finds the Wine and Proton prefixes.
 
-To uninstall, delete those two files. If something doesn't work, look at `ViceHook.log` in the same folder first. After a crash, `ViceHook-crash.txt` there names the mod it happened in.
+On a Mac, ViceHook runs under [WinMac](https://github.com/sahib453/WinMac) (preview, untested on a Mac). Run `sh install.sh`
+too, then start the game with `WINMAC_MODS=1`. [docs/INSTALL.md](docs/INSTALL.md#mac-winmac-preview) has the steps.
+
+To uninstall, run `install.bat -Uninstall`. If something doesn't work, look at `ViceHook.log` in the same folder first. After a crash, `ViceHook-crash.txt` there names the mod it happened in.
 
 [docs/INSTALL.md](docs/INSTALL.md) has the mods folder for every layer and the installer's options. It also says
 what the installer does when another mod already put a `ViceHook.dll` there. [docs/COMPAT.md](docs/COMPAT.md) lists
@@ -61,14 +79,15 @@ What's in it:
 
 - Player: god mode, heal, wanted level, heat, no ragdoll, invisible, fast run, super jump, walk on water, add cash,
   health regeneration, focus, stamina, wallet, stash and bank, switching character, changing your player model, and
-  1,212 animations (the game's scenarios)
+  1,212 animations (the game's scenarios) and 37,525 animation clips
 - Weapons: 117 weapons by category, saved loadouts and presets, infinite ammo, explosive bullets
-- Vehicle: paint, window tint, neon, wheels and 475 rim styles, repair, engine power and performance parts, flying, auto drive
+- Vehicle: paint, window tint, neon, wheels and 475 rim styles, repair, engine power and performance parts, flying, auto drive, siren stages
 - Spawn: 325 vehicles, 26,566 objects and 2,715 peds (260 animals), with search, favourites, a prop editor and bodyguards
-- A garage, saved positions, 149 landmarks, the map's 1,144 regions, 2,190 activity spots (stunt jumps, shops, gas stations ...) and about 2,590 interiors to teleport to
+- A garage, saved positions, 149 landmarks, the map's 1,086 regions, 2,190 activity spots (stunt jumps, shops, gas stations ...) and about 2,590 interiors to teleport to
 - Story: pass a mission that's on offer
-- Time, weather (all 167 types, 4,591 time-cycle presets, thermal and night vision) and world settings
+- Time, weather (167 types, 4,591 time-cycle presets, thermal and night vision) and world settings
 - A hotkey for any toggle or action, and every menu key can be changed
+- Pictures of every prop and vehicle, drawn from your own game files by `tools/previews.py` (with Blender)
 
 [docs/VICEMENU.md](docs/VICEMENU.md) has all of it: every page, the hotkeys, the settings file and the optional
 preview pictures. [docs/TEST-LOG.md](docs/TEST-LOG.md) has what was run in game for each version.
@@ -76,7 +95,8 @@ preview pictures. [docs/TEST-LOG.md](docs/TEST-LOG.md) has what was run in game 
 ## Lua mods
 
 Since 0.9.0 ViceMenu runs Lua 5.4 mods. Most mods don't need a compiler. A mod is a folder `scripts\<mod>\` next to
-`ViceMenu.asi` with a `main.lua` in it.
+`ViceMenu.asi` with a `main.lua` in it. Since 0.16.0 `ViceLua.asi` runs them when ViceMenu isn't there, so they also
+work with Kerosene or no menu. Their pages only show in ViceMenu ([docs/lua-api.md](docs/lua-api.md#without-vicemenu)).
 
 A mod can:
 
@@ -90,25 +110,36 @@ A mod can:
 - spawn things
 - read and change vehicle parts
 - draw on the screen: boxes, lines, shapes, text and pictures from its own folder (0.12.0)
+- play sound files from its own folder, also at a place in the world, quieter further away (0.14.0)
+- play the game's animation clips on the player or anyone, and draw with fonts and pictures of its own (0.16.0)
 
 It's sandboxed. It can't reach files outside its folder. It has no `os.execute`, and `require` only loads modules
 from its own folder or the shared `scripts\lib` (0.12.0). Mods can call each other's functions (0.12.0). If a mod fails,
 only that mod gets turned off. Its file and line are in `ViceHook.log`.
 
 To install one, run `install.bat -Mod <mod.zip>` or unzip it into the mods folder. ViceMenu > Lua mods lists them.
+`install.bat -ListMods` shows the [mod list](https://projects.ethanaldrich.net/vicehook/mods/), and
+`install.bat -FromList <id>` installs one of its mods from its author's own release, after checking its SHA-256.
 A mod with a plugin or changed game data too can come as one package zip, which `install.bat -Mod` also takes and
-`install.bat -RemoveMod <id>` removes. [docs/PACKAGE.md](docs/PACKAGE.md) says how to make one.
+`install.bat -RemoveMod <id>` removes. The changed game data can also be loose files, which vicerpf's mod loader reads in
+place of the game's, with nothing rebuilt. [docs/PACKAGE.md](docs/PACKAGE.md) says how to make one.
 Reload Lua mods loads them all again without restarting the game. Since 0.12.0 a mod also reloads by itself when you
 save one of its `.lua` files, and an edit with a mistake leaves the old version running.
 
 To write one, start from [template-lua/](template-lua/). It's also on GitHub as
 [vicehook-lua-template](https://github.com/0x000NULL/vicehook-lua-template). It has offline tests that run against a
 stand-in game. The API is in [docs/lua-api.md](docs/lua-api.md).
-[docs/cookbook.md](docs/cookbook.md) has 61 short mods to copy from.
+[docs/cookbook.md](docs/cookbook.md) has 61 short mods to copy from. `vh.bat` in the release zip makes, tests,
+packages and deploys a mod from the command line ([docs/vh.md](docs/vh.md)). In VS Code, the ViceHook extension
+(`vicehook-<version>.vsix` in each release, [vscode/README.md](vscode/README.md)) completes native names, shows the
+game's log beside your code and runs Lua in the game.
 
 [examples/](examples/) has 20 Lua mods, each with tests. [examples/garage/](examples/garage/) is a full mod. It
 saves vehicles with every part they have. It has a favourite on F11 and "Keep my last car".
 [examples/position-recorder/](examples/position-recorder/) is a small one. It records your position to a file.
+
+Since 0.17.0 `ViceLuau.asi` also runs the `.luau` scripts written for VISE, unchanged: put them in `scripts\` too.
+[docs/luau.md](docs/luau.md) says what works and what doesn't yet.
 
 ## Writing plugins
 
@@ -144,8 +175,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 Build it as an x64 DLL named `*.asi`. Link it against `ViceHook.lib`. [docs/PLUGINS.md](docs/PLUGINS.md) has every
 SDK function. It also covers how GTA VI's script VM is different from GTA V's.
 
+Coming from VISE, ScriptHook VI or Menyoo DX12? [docs/porting/](docs/porting/) has a guide for each, with a worked
+port that CI builds: [from VISE](docs/porting/from-vise.md) (C and Luau),
+[from ScriptHook VI](docs/porting/from-scripthook-vi.md) and [from a Menyoo plugin](docs/porting/from-menyoo.md).
+
 Every export is listed in [sdk/abi/exports.txt](sdk/abi/exports.txt) with its first release. A listed export is never
-removed or changed, and CI checks that. `main.h` is plain C too, so Rust, Zig or C# bindings can read it.
+removed or changed, and CI checks that. `main.h` is plain C too: [docs/rust.md](docs/rust.md) has a Rust crate and template, and C and Zig examples.
 `getHookFeature(name)` says whether an export works in the running game, not only whether it is there. The conformance plugin checks any ViceHook.dll against that list in the game
 ([sdk/conformance/README.md](sdk/conformance/README.md)).
 
@@ -158,7 +193,7 @@ in `%TEMP%\ViceHook`. So you can rebuild an `.asi` straight into the mods folder
 ## Native console
 
 Press `` ` `` in game. It's the key left of 1. Type a native's name and its arguments. The result shows up below it.
-Every call and result also goes to `ViceConsole.log`. That helps with working out the 4,700 natives that don't have a
+Every call and result also goes to `ViceConsole.log`. That helps with working out the natives that don't have a
 name yet.
 
 ```
@@ -180,8 +215,8 @@ seconds. So you can do something in game and see which natives it uses. The rest
 
 ## ViceHook.ini
 
-`ViceHook.ini` next to `ViceHook.dll` is optional. It was added in 0.9.1. It moves ViceHook's two keys. It can also
-turn on the timing log.
+`ViceHook.ini` next to `ViceHook.dll` is optional. It was added in 0.9.1. It moves ViceHook's two keys. It also
+sets a few options, like the timing log, the update check and where the overlay is drawn.
 
 ```ini
 ; ViceHook.ini, beside ViceHook.dll
@@ -248,8 +283,11 @@ my blog: [How a GTA VI script hook works](https://ethanaldrich.org/blog/vicehook
 
 - Project page, changelog and a mirror with checksums:
   [projects.ethanaldrich.net/vicehook](https://projects.ethanaldrich.net/vicehook/)
+- Where it's going: [ROADMAP.md](ROADMAP.md)
 - All 6,829 natives, searchable by name or hash:
   [natives page](https://projects.ethanaldrich.net/vicehook/natives.html)
+- Every plugin export and Lua function, one page each, and the Lua cookbook:
+  [API reference](https://projects.ethanaldrich.net/vicehook/api.html)
 - How the GTA VI script VM works: [NATIVES.txt](https://projects.ethanaldrich.net/vicehook/NATIVES.txt.html)
 - Mods and tools tagged `vicehook`: [github.com/topics/vicehook](https://github.com/topics/vicehook). I don't check
   these. Some of them ship their own `ViceHook.dll`.

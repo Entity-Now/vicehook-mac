@@ -407,6 +407,16 @@ void pin(const std::vector<std::string>& t) {
     print(b, static_cast<uint32_t>(g_pins[k][0]) ? kOk : kErr);
 }
 
+// "money": the four balances on one line; checking says "not open" for a save whose account the game hasn't opened yet
+// (its bucket has no cash stack, so $0 would be a guess) and "unreadable" when it can't be read
+void money() {
+    auto dollars = [](int64_t v) { return v < 0 ? std::string("unreadable") : "$" + std::to_string(v); };
+    std::string checking = "unreadable";
+    if (const int stacks = checkingStacks(); stacks == 0) checking = "not open";
+    else if (stacks > 0) checking = dollars(moneyGet(VH_MONEY_CHECKING));
+    print("wallet " + dollars(moneyGet(VH_MONEY_WALLET)) + ", stash " + dollars(moneyGet(VH_MONEY_STASH)) + ", checking " + checking +
+          ", savings " + dollars(moneyGet(VH_MONEY_SAVINGS)), kOk);
+}
 void unpin(const std::vector<std::string>& t) {
     uint64_t k = 0;
     if (t.size() < 2) {  // list them
@@ -489,7 +499,7 @@ void spawn(const std::vector<std::string>& t) {
     std::string kind = t.size() > 1 ? upper(t[1]) : "";
     if (t.size() < 3 || !(kind == "VEHICLE" || kind == "PED" || kind == "OBJECT") ||
         !(parseInt(t[2], key) || (t[2][0] == '$' && lookup(t[2], 'a', two) && (key = two[0], true))))
-        return print("spawn object|vehicle|ped 0x<model key>|$n   (GET_ENTITY_MODEL veh gives a key)", kErr);
+        return print("spawn object|vehicle|ped 0x<model key>|$n [plate TEXT]   (GET_ENTITY_MODEL veh gives a key)", kErr);
     uint64_t me[2];
     if (!lookup("me", 'e', me)) return print("no player", kErr);
     Entity ped{me[0], me[1]};
@@ -503,6 +513,11 @@ void spawn(const std::vector<std::string>& t) {
     uint64_t cells[2] = {e.a, e.b};
     addResult("e", cells, 2);
     print("$" + std::to_string(g_results.size()) + " = " + formatCells("e", cells, 2), kOk);
+    if (kind == "VEHICLE" && t.size() > 4 && upper(t[3]) == "PLATE") {  // spawn vehicle KEY plate TEXT (_ for a space)
+        std::string text = t[4];
+        for (char& c : text) if (c == '_') c = ' ';
+        print(vehiclePlateSet(e, text.c_str()) ? "plate text set" : "plate text not set (1 to 8 of A-Z 0-9)", kOk);
+    }
 }
 
 // rpfmod info | list | install PATH | uninstall NAME | job N: the vicerpf mod exports (src/rpfmods.cpp).
@@ -559,12 +574,18 @@ void help() {
              "call 0xID cells...    any native id with raw cells (ints, 1.5f floats, \"text\", &0)",
              "peek ADDR|$n|&n [bytes]   memory as 64-bit words (a task object a native returned, a buffer)",
              "pin ADDR|$n           hold a task object strongly so it isn't reclaimed; unpin [N] lists/releases",
+             "bundle                zip the logs, crash report, settings, plugin list and versions for a bug report (nothing is sent)",
+             "money                 wallet, stash, checking and savings; checking says not open before the save has the account",
+             "plate get|set $n [TEXT]  a vehicle's plate text; set takes until the plate is drawn (_ stands for a space)",
+             "updates [yes|no|check]  the update check: its answer, and what it found (yes or no answers it; check starts a pass)",
+             "part list|fits|add|remove $n [HEXID]  a vehicle's parts (part value HEXID FIELDHEX: a wheel step's number)",
              "tasktypes [token]     this script program's task type ranges, or the record a token selects",
-             "spawn object|vehicle|ped KEY  create one 3 m in front of you (KEY: a 64-bit model key or $n)",
+             "spawn object|vehicle|ped KEY [plate TEXT]  create one 3 m in front of you (KEY: a 64-bit model key or $n; a vehicle can take a plate text, _ for a space)",
              "find TEXT             natives whose name contains TEXT",
              "rpfmod info | list | install PATH | uninstall NAME | job N   vicerpf mods: each starts a job (job N:",
              "   its state and vicerpf's last lines); what a job builds is used from the next start",
              "perf                  each plugin's time per frame (one over 5 ms is named in ViceHook.log)",
+             "pools                 how full the ped, vehicle and object pools are (in use / room)",
              "info NAME             a native's parameters, id, address and confidence",
              "trace NAME|PREFIX*|0xID   log the game's own calls to it into ViceTrace.log",
              "flow [active [N] | finished [N] | node NODE | guid NODE | post NODE PORT [KIND]]   story flow runner:",
@@ -572,6 +593,7 @@ void help() {
              "flow pass NODE [CODE]  give an active content node the result CODE (default 0) as a mission end does",
              "   (only while that mission has not been started; refused while a mission holds the runner)",
              "flow arm NODE... [code=N] | flow arm [clear]   pass each node on the first frame it can be passed",
+             "flow phonecache [spoil]   where the phone's message store was found; spoil (for tests) makes the next read scan again",
              "cash              run the story cheat playercash (+$250,000, as far as the carried cash has room)",
              "flow ctl | stop | start | jump NODE... [flags=30] [restart=1] [timeout=18000]   flow controller:",
              "   status, StopFlow / StartFlow, the game's flow jump (triggers real autosaves: back up saves first;",
@@ -580,11 +602,21 @@ void help() {
              "trace find V1 V2 ...  log every game call that passes or gets back one of these u32 values",
              reload.c_str(),
              "overlayshot           save the overlay's next frame (menus, notifications) as ViceOverlay.png",
+             "frameshot             save the next frame the game presents (the overlay in it with in_frame) as ViceFrame.png",
              "pad BUTTON... [ms]    press pad buttons for ms (150) on pad slot 0, for test scripts (A B X Y START BACK",
-             "   LB RB UP DOWN LEFT RIGHT): the game and plugins see them, a pad plugged in or not; after the first, or",
+             "   LB RB LT RT UP DOWN LEFT RIGHT): the game and plugins see them, a pad plugged in or not; after the first, or",
              "   pad CONNECT, slot 0 stays a connected pad, so the layer keeps polling it",
+             "   sticks too: LX= LY= RX= RY= from -1 to 1, up and right positive (pad LX=-1 RT 3000: steer left, throttle)",
              "key NAME... [ms]      press keys for ms (150) as plugins get them, focus or not, for test scripts (F1-F24",
              "   ENTER ESC BACK UP DOWN LEFT RIGHT TAB SPACE DELETE, a letter or digit); the game doesn't get them",
+             "view                  whether pads reach the game now: in front, in plain view, or held (and by what)",
+             "cursor [hide MS|off]  hide_cursor's state; kept hidden MS ms (test scripts); off: the game window's own procedure back",
+             "where                 the mods folder and ViceHook.log's path",
+             "log [N] [TEXT]        the last N (20) lines of ViceHook.log, only those with TEXT when given",
+             "lua [@MOD] CODE       run CODE in the Lua host (ViceLua.asi, or ViceMenu with Lua mods), in a fresh",
+             "   sandbox or in loaded mod MOD's environment: what it prints and returns comes back, within 5 s",
+             "   (lua [@MOD] b64:BASE64 for code of several lines)",
+             "menu                  the plugin menu pages as JSON, a page a line, then ViceMenu's own tree if it answers",
              "# text                a note in ViceConsole.log      clear: empty this screen",
          })
         print(s, kDim);
@@ -634,8 +666,11 @@ std::string pressCommand(const std::vector<std::string>& t, bool* ok) {
             {"A", XINPUT_GAMEPAD_A}, {"B", XINPUT_GAMEPAD_B}, {"X", XINPUT_GAMEPAD_X}, {"Y", XINPUT_GAMEPAD_Y},
             {"START", XINPUT_GAMEPAD_START}, {"BACK", XINPUT_GAMEPAD_BACK}, {"LB", XINPUT_GAMEPAD_LEFT_SHOULDER},
             {"RB", XINPUT_GAMEPAD_RIGHT_SHOULDER}, {"UP", XINPUT_GAMEPAD_DPAD_UP}, {"DOWN", XINPUT_GAMEPAD_DPAD_DOWN},
-            {"LEFT", XINPUT_GAMEPAD_DPAD_LEFT}, {"RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT}};
+            {"LEFT", XINPUT_GAMEPAD_DPAD_LEFT}, {"RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT}, {"LT", kPadLT}, {"RT", kPadRT}};
         WORD bits = 0;
+        int16_t axes[4] = {};
+        bool anyAxis = false;
+        static const char* const kAxes[] = {"LX=", "LY=", "RX=", "RY="};  // sticks, -1 to 1, up and right positive
         if (t.size() == 2 && upper(t[1]) == "CONNECT") {  // a pad present before the first press: the layer polls it
             padConnect();
             *ok = true;
@@ -646,11 +681,18 @@ std::string pressCommand(const std::vector<std::string>& t, bool* ok) {
             bool known = false;
             for (const auto& b : kButtons)
                 if (w == b.name) bits |= b.bit, known = true;
+            for (int a = 0; a < 4 && !known; a++) {
+                if (w.rfind(kAxes[a], 0) != 0) continue;
+                char* end = nullptr;
+                const double v = strtod(w.c_str() + 3, &end);
+                if (w.size() <= 3 || *end || !(v >= -1.0 && v <= 1.0)) return "pad: " + t[i] + " wants a value from -1 to 1";
+                axes[a] = static_cast<int16_t>(v < 0 ? v * 32768.0 : v * 32767.0), anyAxis = known = true;
+            }
             if (!known && !(parseInt(t[i], ms) && ms > 0 && ms <= 5000))
-                return "pad A|B|X|Y|START|BACK|LB|RB|UP|DOWN|LEFT|RIGHT ... [ms, 1 to 5000]: what is " + t[i] + "?";
+                return "pad A|B|X|Y|START|BACK|LB|RB|LT|RT|UP|DOWN|LEFT|RIGHT|LX=|LY=|RX=|RY= ... [ms, 1 to 5000]: what is " + t[i] + "?";
         }
-        if (!bits) return "pad: which button? (A, B, X, Y, START, BACK, LB, RB, UP, DOWN, LEFT, RIGHT)";
-        padPress(bits, static_cast<DWORD>(ms));
+        if (!bits && !anyAxis) return "pad: which button or stick? (A, B, X, Y, START, BACK, LB, RB, LT, RT, UP, DOWN, LEFT, RIGHT, LX=, LY=, RX=, RY=)";
+        padPress(bits, static_cast<DWORD>(ms), anyAxis ? axes : nullptr);
         *ok = true;
         return "pad: pressed for " + std::to_string(ms) + " ms";
     }
@@ -680,6 +722,226 @@ std::string pressCommand(const std::vector<std::string>& t, bool* ok) {
     return "key: pressed for " + std::to_string(ms) + " ms";
 }
 
+// ---- where, log, lua: for programs on the control pipe (tools/mcp.py), and handy typed too
+std::string utf8(const std::wstring& w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// The last N lines of ViceHook.log, only those holding TEXT when it is given: read from the end, at most 4 MiB back.
+void logTail(const std::vector<std::string>& t, const std::string& line) {
+    uint64_t n = 20;
+    size_t textAt = 1;
+    if (t.size() > 1 && parseInt(t[1], n)) textAt = 2;
+    if (n < 1 || n > 500) return print("log [N, 1 to 500] [TEXT]: the last N lines of ViceHook.log, with TEXT in them", kErr);
+    std::string text;
+    if (t.size() > textAt) {  // the rest of the line as typed, spaces and all
+        size_t at = 0;
+        for (size_t i = 0; i < textAt; i++) at = line.find(t[i], at) + t[i].size();
+        text = line.substr(line.find_first_not_of(' ', at));
+    }
+    std::string data;
+    if (FILE* f = _wfopen((vhDir() + L"\\ViceHook.log").c_str(), L"rb")) {
+        _fseeki64(f, 0, SEEK_END);
+        const long long size = _ftelli64(f), from = size > (4ll << 20) ? size - (4ll << 20) : 0;
+        _fseeki64(f, from, SEEK_SET);
+        data.resize(static_cast<size_t>(size - from));
+        data.resize(fread(data.data(), 1, data.size(), f));
+        fclose(f);
+    }
+    std::vector<std::string> picked;
+    for (size_t end = data.size(); end > 0 && picked.size() < n;) {
+        size_t start = data.rfind('\n', end - 1);
+        start = start == std::string::npos ? 0 : start + 1;
+        std::string l = data.substr(start, end - start);
+        while (!l.empty() && (l.back() == '\r' || l.back() == '\n')) l.pop_back();
+        if (!l.empty() && l.rfind("> log", 0) != 0 && (text.empty() || l.find(text) != std::string::npos)) picked.push_back(l);
+        end = start > 0 ? start - 1 : 0;
+    }
+    if (picked.empty()) return print(text.empty() ? "ViceHook.log is empty" : "no line has " + text, kDim);
+    for (auto i = picked.rbegin(); i != picked.rend(); ++i) print(*i, kText);
+}
+
+// lua [@MOD] CODE: the code goes out on the event bus as "vicehook.lua.run" {"id","code"} (with "mod" for @MOD); the
+// Lua host (ViceLua.asi, or ViceMenu with its Lua mods) runs it as a chunk in a fresh sandbox, or in the loaded mod
+// MOD's environment, and answers "vicehook.lua.result" {"id","ok","out"} (with "mod" when it ran in one). This waits
+// up to 5 s for that answer, in the console's script, and prints its lines.
+struct LuaAnswer {
+    int id = 0;
+    bool got = false, ok = false, inMod = false;
+    std::vector<std::string> out;
+};
+LuaAnswer g_lua;
+int g_luaNext = 1, g_luaSub = 0;
+
+std::string jsonText(const std::string& s) {
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') o += '\\', o += static_cast<char>(c);
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) {
+            char b[8];
+            snprintf(b, sizeof(b), "\\u%04x", c);
+            o += b;
+        } else o += static_cast<char>(c);
+    }
+    return o + "\"";
+}
+
+// A JSON string starting at s[i] (the opening quote): its text, and i past the closing quote. \uXXXX below 0x80 only;
+// others become '?'. Enough for the Lua host's answer, which this side asked for.
+std::string jsonString(const std::string& s, size_t& i) {
+    std::string o;
+    for (i++; i < s.size() && s[i] != '"'; i++) {
+        if (s[i] != '\\' || i + 1 >= s.size()) { o += s[i]; continue; }
+        const char e = s[++i];
+        if (e == 'n') o += '\n';
+        else if (e == 't') o += '\t';
+        else if (e == 'r') o += '\r';
+        else if (e == 'u' && i + 4 < s.size()) {
+            const int c = static_cast<int>(strtol(s.substr(i + 1, 4).c_str(), nullptr, 16));
+            o += c > 0 && c < 0x80 ? static_cast<char>(c) : '?';
+            i += 4;
+        } else o += e;
+    }
+    i++;
+    return o;
+}
+
+void luaResult(const char*, const char* json, void*) {
+    const std::string j = json ? json : "";
+    const size_t idAt = j.find("\"id\"");
+    if (idAt == std::string::npos || atoi(j.c_str() + j.find(':', idAt) + 1) != g_lua.id) return;  // another caller's
+    g_lua.ok = j.find("\"ok\":true") != std::string::npos || j.find("\"ok\": true") != std::string::npos;
+    g_lua.inMod = j.find("\"mod\"") != std::string::npos;
+    g_lua.out.clear();
+    const size_t outAt = j.find("\"out\"");
+    if (outAt != std::string::npos) {
+        size_t i = j.find('[', outAt);
+        while (i != std::string::npos && i < j.size()) {
+            i = j.find_first_of("\"]", i + 1);
+            if (i == std::string::npos || j[i] == ']') break;
+            g_lua.out.push_back(jsonString(j, i));
+            i--;  // find_first_of starts after it
+        }
+    }
+    g_lua.got = true;
+}
+
+}  // namespace
+
+// The payload of a lua line ("lua [@MOD] CODE", CODE as text or b64:BASE64) for request ID, or "" and why in *ERR.
+// MOD is a loaded mod's folder name: letters, digits, '_', '-' and '.', 1 to 64 of them.
+std::string consoleLuaPayload(const std::string& line, int id, std::string* mod, std::string* err) {
+    mod->clear();
+    size_t at = line.find_first_not_of(" \t", line.find_first_of(" \t") == std::string::npos ? line.size() : line.find_first_of(" \t"));
+    if (at != std::string::npos && line[at] == '@') {
+        const size_t end = line.find_first_of(" \t", at);
+        *mod = line.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
+        const bool named = !mod->empty() && mod->size() <= 64 &&
+                           mod->find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") == std::string::npos;
+        if (!named) return *err = "lua @MOD CODE: MOD is a mod's folder name (letters, digits, _ - and ., up to 64)", "";
+        at = end == std::string::npos ? end : line.find_first_not_of(" \t", end);
+    }
+    if (at == std::string::npos)
+        return *err = "lua [@MOD] CODE: runs CODE in the game's Lua host (in mod MOD's environment) and prints what it printed and returned", "";
+    std::string code = line.substr(at);
+    if (code.rfind("b64:", 0) == 0) {  // code of several lines, from a program: base64, as a pipe line is one line
+        std::string raw;
+        int bits = 0, acc = 0;
+        for (size_t i = 4; i < code.size(); i++) {
+            const char c = code[i];
+            const char* tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const char* p = c ? strchr(tab, c) : nullptr;
+            if (c == '=') break;
+            if (!p) return *err = "lua b64:...: that isn't base64", "";
+            acc = (acc << 6) | static_cast<int>(p - tab), bits += 6;
+            if (bits >= 8) bits -= 8, raw += static_cast<char>((acc >> bits) & 0xFF);
+        }
+        code = raw;
+    }
+    std::string json = "{\"id\":" + std::to_string(id) + ",\"code\":" + jsonText(code);
+    if (!mod->empty()) json += ",\"mod\":" + jsonText(*mod);
+    json += "}";
+    if (json.size() > 32 * 1024) return *err = "lua: the code is too long (the event bus takes 32 KiB)", "";
+    return json;
+}
+
+// The plugin menu registry (menuPageAdd's pages) as one JSON object a page: {"page","title","items":[{"label",
+// "kind","value"[, "options"][, "min","max","step"][, "link"]}]}, for the menu console line and the MCP server.
+std::vector<std::string> consoleMenuLines() {
+    static const char* kKinds[] = {"action", "toggle", "choice", "slider", "link", "info"};
+    std::vector<std::string> out;
+    int ids[256];
+    const int n = (std::min)(menuPageList(ids, 256), 256);
+    for (int i = 0; i < n; i++) {
+        char title[256] = {};
+        const int count = menuPageInfo(ids[i], title, sizeof(title));
+        std::string j = "{\"page\":" + std::to_string(ids[i]) + ",\"title\":" + jsonText(title) + ",\"items\":[";
+        for (int k = 0; k < count; k++) {
+            VhMenuItem it{};
+            it.size = sizeof(it);
+            char label[256] = {}, options[2048] = {};
+            if (menuItemInfo(ids[i], k, &it, label, sizeof(label), options, sizeof(options)) < 0) continue;
+            if (j.back() != '[') j += ",";
+            j += "{\"label\":" + jsonText(label) + ",\"kind\":\"" + (it.kind >= 0 && it.kind <= 5 ? kKinds[it.kind] : "?") +
+                 "\",\"value\":" + std::to_string(it.value);
+            if (it.kind == VH_ITEM_CHOICE) j += ",\"options\":" + jsonText(options);
+            if (it.kind == VH_ITEM_SLIDER) j += ",\"min\":" + std::to_string(it.min) + ",\"max\":" + std::to_string(it.max) + ",\"step\":" + std::to_string(it.step);
+            if (it.kind == VH_ITEM_LINK) j += ",\"link\":" + std::to_string(it.link);
+            j += "}";
+        }
+        out.push_back(j + "]}");
+    }
+    return out;
+}
+
+namespace {
+
+// menu: the registry's pages, then ViceMenu's own tree when it answers "vicehook.menu.tree" {"id"} with
+// "vicehook.menu.tree.result" {"id",...} within 1 s (its JSON printed as it came).
+std::string g_menuAnswer;
+int g_menuId = 0, g_menuSub = 0;
+void menuResult(const char*, const char* json, void*) {
+    const std::string j = json ? json : "";
+    const size_t idAt = j.find("\"id\"");
+    if (idAt != std::string::npos && atoi(j.c_str() + j.find(':', idAt) + 1) == g_menuId) g_menuAnswer = j;
+}
+void menuRun() {
+    const std::vector<std::string> pages = consoleMenuLines();
+    if (pages.empty()) print("no plugin menu pages", kDim);
+    for (const std::string& p : pages) print(p, kOk);
+    g_menuAnswer.clear();
+    g_menuId = g_luaNext++;
+    if (!g_menuSub) g_menuSub = eventSubscribe(reinterpret_cast<HMODULE>(&__ImageBase), "vicehook.menu.tree.result", menuResult, nullptr);
+    if (!g_menuSub || !eventEmit("vicehook.menu.tree", ("{\"id\":" + std::to_string(g_menuId) + "}").c_str())) return;
+    for (ULONGLONG until = GetTickCount64() + 1000; g_menuAnswer.empty() && GetTickCount64() < until;) WAIT(0);
+    if (g_menuAnswer.empty()) return print("ViceMenu didn't answer within 1 s: its own pages aren't listed", kDim);
+    print(g_menuAnswer, kOk);
+}
+
+void luaRun(const std::string& line) {
+    g_lua = LuaAnswer{};
+    g_lua.id = g_luaNext++;
+    std::string mod, err;
+    const std::string json = consoleLuaPayload(line, g_lua.id, &mod, &err);
+    if (json.empty()) return print(err, kErr);
+    if (!g_luaSub) g_luaSub = eventSubscribe(reinterpret_cast<HMODULE>(&__ImageBase), "vicehook.lua.result", luaResult, nullptr);
+    if (!g_luaSub || !eventEmit("vicehook.lua.run", json.c_str())) return print("lua: the event bus refused it", kErr);
+    for (ULONGLONG until = GetTickCount64() + 5000; !g_lua.got && GetTickCount64() < until;) WAIT(0);
+    if (!g_lua.got)
+        return print("lua: no Lua host answered within 5 s (ViceLua.asi, or ViceMenu.asi with Lua mods on)", kErr);
+    // a host that doesn't know "mod" runs the code in a fresh sandbox and says nothing of a mod: not what was asked
+    if (!mod.empty() && g_lua.ok && !g_lua.inMod)
+        return print("lua @" + mod + ": this Lua host doesn't run code in a mod; its answer came from a fresh sandbox", kErr);
+    if (g_lua.out.empty()) print(g_lua.ok ? "ok" : "failed", g_lua.ok ? kOk : kErr);
+    for (const std::string& l : g_lua.out) print(l, g_lua.ok ? kOk : kErr);
+}
+
 void run(const std::string& line) {
     print("> " + line, kDim);
     if (line[0] == '#') return print("noted in ViceConsole.log", kDim);
@@ -697,9 +959,58 @@ void run(const std::string& line) {
         }
         return;
     }
+    if (cmd == "TEXTURES") {  // textures [add STORE OFFSET STORED SIZE FILE | replace STORE KEY PNG | remove ID]: the storage swaps, for testing
+        if (t.size() == 7 && upper(t[1]) == "ADD") {
+            const std::string store = t[2];
+            t.erase(t.begin() + 2);  // the rest as before: OFFSET STORED SIZE FILE
+            std::vector<uint8_t> bytes(static_cast<size_t>(strtoull(t[4].c_str(), nullptr, 0)));
+            FILE* f = nullptr;
+            fopen_s(&f, t[5].c_str(), "rb");  // a test file (ANSI path)
+            const size_t got = f ? fread(bytes.data(), 1, bytes.size(), f) : 0;
+            if (f) fclose(f);
+            if (bytes.empty() || got != bytes.size()) return print("textures add: " + t[5] + " doesn't hold " + t[4] + " bytes", kErr);
+            const int id = textureSwapAdd(store.c_str(), strtoull(t[2].c_str(), nullptr, 0), static_cast<uint32_t>(strtoul(t[3].c_str(), nullptr, 0)),
+                                          static_cast<uint32_t>(bytes.size()), bytes.data());
+            return id ? print("textures: swap " + std::to_string(id) + " added", kOk) : print(texturesText(), kErr);
+        }
+        if (t.size() == 5 && upper(t[1]) == "REPLACE") {  // textures replace STORE KEY PNG: through vicerpf's texture encode
+            const int id = textureReplace(t[2].c_str(), strtoull(t[3].c_str(), nullptr, 16), t[4].c_str());
+            return id ? print("textures: replaced, id " + std::to_string(id), kOk) : print("textures replace: no swap (ViceHook.log says why)", kErr);
+        }
+        if (t.size() == 3 && upper(t[1]) == "REMOVE")
+            return textureSwapRemove(atoi(t[2].c_str())) ? print("textures: swap removed", kOk) : print("textures: no such swap", kErr);
+        return printLines(texturesText(), kOk, 1000);
+    }
+    if (cmd == "POOLS") {
+        std::string s;
+        const char* const names[] = {"peds", "vehicles", "objects"};
+        for (int k = 0; k < 3; k++) {
+            int used = 0, room = 0;
+            s += std::string(k ? ", " : "") + names[k] + " " +
+                 (poolCapacity(k, &used, &room) ? std::to_string(used) + "/" + std::to_string(room) : "unreadable");
+        }
+        return print(s, kOk);
+    }
     if (cmd == "RELOAD") { requestReload(); return print("reloading the plugins", kOk); }
+    if (cmd == "VIEW") return print(overlayViewText(), kOk);  // pads reach the game, or held and by what (test scripts)
+    if (cmd == "CURSOR") return print(cursorCommand(t), kOk);
+    if (cmd == "WHERE") {
+        print("mods folder: " + utf8(vhDir()), kOk);
+        return print("log: " + utf8(vhDir() + L"\\ViceHook.log"), kOk);
+    }
+    if (cmd == "LOG") return logTail(t, line);
+    if (cmd == "LUA") return luaRun(line);
+    if (cmd == "MENU") return menuRun();
     if (cmd == "RPFMOD") return rpfmodCommand(t);
     if (cmd == "OVERLAYSHOT") { overlaySnapshot(); return print("the next overlay frame goes to ViceOverlay.png", kOk); }
+    if (cmd == "PHONE") {  // the phone's screen (phoneScreenShow): `phone`, `phone show LAYER`, `phone hide`
+        if (t.size() > 2 && t[1] == "show") return print(phoneScreenShow(atoi(t[2].c_str())) ? "that layer is the phone's screen" : "no hooks, or no such layer", kOk);
+        if (t.size() > 1 && t[1] == "hide") return print(phoneScreenShow(0) ? "the game's own phone screen again" : "no hooks", kOk);
+        return print(phoneScreenStatus(), kOk);
+    }
+    if (cmd == "FRAMESHOT")
+        return frameShot() ? print("the next frame the game presents goes to ViceFrame.png", kOk)
+                           : print("the swap chain's Present can't be hooked here", kErr);
     if (cmd == "PAD" || cmd == "KEY") {
         bool ok = false;
         const std::string r = pressCommand(t, &ok);
@@ -776,6 +1087,72 @@ void run(const std::string& line) {
     if (cmd == "SPAWN") return spawn(t);
     if (cmd == "PIN") return pin(t);
     if (cmd == "UNPIN") return unpin(t);
+    if (cmd == "BUNDLE") {
+        std::string path, why;
+        return supportBundleMake(&path, &why) ? print("support bundle: " + path, kOk) : print("support bundle failed: " + why, kErr);
+    }
+    if (cmd == "PLATE") {  // plate get $n | plate set $n TEXT   (_ stands for a space in TEXT)
+        uint64_t cells[2] = {0, 0};
+        std::string sub = t.size() > 1 ? t[1] : "";
+        for (char& c : sub) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        if (t.size() < 3 || (sub != "GET" && sub != "SET") || !lookup(t[2], 'e', cells)) return print("plate get $n | plate set $n TEXT (_ for a space)", kErr);
+        const Vehicle v{cells[0], cells[1]};
+        if (sub == "GET") {
+            char text[16];
+            if (!vehiclePlateGet(v, text, sizeof(text))) return print("no plate object for that vehicle (yet)", kErr);
+            return print(std::string("plate '") + text + "'", kOk);
+        }
+        if (t.size() < 4) return print("plate set $n TEXT", kErr);
+        std::string text = t[3];
+        for (char& c : text) if (c == '_') c = ' ';
+        return print(vehiclePlateSet(v, text.c_str()) ? "plate text set" : "not set: the text isn't 1 to 8 of A-Z 0-9, or the plate is drawn already", kOk);
+    }
+    if (cmd == "UPDATES") {  // updates | updates yes | updates no | updates check   (typing yes or check is the player's ask)
+        std::string sub = t.size() > 1 ? upper(t[1]) : "";
+        if (sub == "YES" || sub == "NO") {
+            updatesAnswer(sub == "YES");
+            return print(sub == "YES" ? "update check on (ViceHook.ini [updates] check = 1)" : "update check off", kOk);
+        }
+        if (sub == "CHECK") return print(updatesCheck() ? "asking GitHub..." : "not started: the answer isn't yes, a pass is running, or the last one was under a minute ago", kOk);
+        int requests = 0;
+        const int st = updatesStatus(&requests), state = updatesState();
+        print(std::string("update check: ") + (state == 1 ? "on" : state == 0 ? "off" : "not asked yet") + ", " +
+                  (st == 0 ? "no pass yet" : st == 1 ? "running" : "done") + ", " + std::to_string(requests) + " requests since start", kOk);
+        VhUpdate list[16];
+        const int n = updatesList(list, 16);
+        for (int i = 0; i < n && i < 16; i++)
+            print(std::string(list[i].name) + " " + list[i].current + ": " + (!list[i].answered ? "no answer" : list[i].newer ? std::string(list[i].latest) + " is out, " + (list[i].file[0] ? list[i].file : "no release file") + " sha256 " + (list[i].sha256[0] ? list[i].sha256 : "unknown") : "the latest"), kDim);
+        return;
+    }
+    if (cmd == "PART") {  // part list|fits|add|remove $n [HEXID], part value HEXID FIELD(hex)   (a vehicle's parts, W24)
+        std::string sub = t.size() > 1 ? upper(t[1]) : "";
+        if (sub == "VALUE" && t.size() >= 4) {
+            float v = 0;
+            const uint32_t id = static_cast<uint32_t>(strtoul(t[2].c_str(), nullptr, 16)), field = static_cast<uint32_t>(strtoul(t[3].c_str(), nullptr, 16));
+            return print(vehiclePartValue(id, field, &v) ? "value " + std::to_string(v) : "no such value", vehiclePartValue(id, field, &v) ? kOk : kErr);
+        }
+        uint64_t cells[2] = {0, 0};
+        if (t.size() < 3 || (sub != "LIST" && sub != "FITS" && sub != "ADD" && sub != "REMOVE") || !lookup(t[2], 'e', cells))
+            return print("part list|fits|add|remove $n [HEXID]   part value HEXID FIELDHEX", kErr);
+        const Vehicle v{cells[0], cells[1]};
+        if (sub == "LIST") {
+            uint32_t ids[512];
+            const int n = getVehicleParts(v, ids, 512);
+            std::string line = std::to_string(n) + " parts:";
+            for (int i = 0; i < n && i < 512; i++) {
+                char b[16];
+                snprintf(b, sizeof(b), " %08x", ids[i]);
+                line += b;
+            }
+            return print(line, n < 0 ? kErr : kOk);
+        }
+        if (t.size() < 4) return print("part " + t[1] + " $n HEXID", kErr);
+        const uint32_t id = static_cast<uint32_t>(strtoul(t[3].c_str(), nullptr, 16));
+        if (sub == "FITS") return print("fits " + std::to_string(vehicleModFits(v, id)) + " (1 yes, 0 not in this model's list, -1 can't tell)", kOk);
+        const BOOL ok = sub == "ADD" ? addVehiclePart(v, id) : removeVehiclePart(v, id);
+        return print(ok ? "done" : "refused", ok ? kOk : kErr);
+    }
+    if (cmd == "MONEY") return money();
     if (cmd == "CALL") {
         uint64_t id;
         if (t.size() < 2 || !parseInt(t[1], id)) return print("call 0x<id> cells...", kErr);
@@ -879,6 +1256,7 @@ void runFile() {
 void consoleMain() {
     print("ViceHook console: type help. Calls and results also go to ViceConsole.log.", kDim);
     for (;;) {
+        pipeRun();  // the control pipe's lines, in this script so natives work: the console open or not
         runFile();
         if (g_open) {
             repeatKeys();
@@ -904,6 +1282,14 @@ void consoleToggle() {
 }
 bool consolePress(const std::string& line, std::string* text, bool* ok) {
     const std::vector<std::string> t = consoleTokens(line);
+    if (t.size() == 1 && upper(t[0]) == "VIEW") return *text = overlayViewText(), *ok = true, true;  // window state only, any thread
+    if (!t.empty() && upper(t[0]) == "CURSOR") return *text = cursorCommand(t), *ok = true, true;  // window state only, any thread
+    if (t.size() == 1 && upper(t[0]) == "SETTINGSTAB") return *text = settingsTabLine(), *ok = true, true;  // no natives: also while the pause menu holds the scripts
+    if (!t.empty() && upper(t[0]) == "PAUSEROW") {  // a pause row's state: no natives, so also while the pause menu holds the scripts
+        *text = pauseRowLine(t.size() > 1 ? atoi(t[1].c_str()) : 1);
+        *ok = true;
+        return true;
+    }
     if (t.empty() || (upper(t[0]) != "PAD" && upper(t[0]) != "KEY")) return false;
     *text = pressCommand(t, ok);
     return true;

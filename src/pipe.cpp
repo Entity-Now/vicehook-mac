@@ -1,12 +1,15 @@
 // The control pipe (docs/CONSOLE.md "Control pipe"): off unless ViceHook.ini has [pipe] on = 1. Then
 // \\.\pipe\ViceHook takes console lines, one per line, from programs of the same Windows user on this PC (an editor, a
-// macro pad, a script), runs each on the script thread as if typed into ViceHook's console ("pad" and "key" at once,
+// macro pad, a script), runs each in the console's script as if typed into ViceHook's console, so natives work, the
+// console open or not ("pad" and "key" at once,
 // on the pipe's thread, as they only set input), and answers each with one
 // line of JSON: {"ok":true,"lines":["..."]}. ok is false when a line it printed was an error.
 #include <windows.h>
 
 #include <sddl.h>
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -73,7 +76,16 @@ DWORD WINAPI serve(void*) {
                     } else {
                         std::unique_lock<std::mutex> lock(g_lock);
                         g_queue.push_back(&r);
-                        g_doneCv.wait(lock, [&] { return r.done || g_stop.load(); });
+                        // The pause menu holds the scripts: a line no script took within 10 s is taken back unrun, so
+                        // one native sent then doesn't block the pipe for the "pad" press that would close the menu
+                        if (!g_doneCv.wait_for(lock, std::chrono::seconds(10), [&] { return r.done || g_stop.load(); })) {
+                            auto it = std::find(g_queue.begin(), g_queue.end(), &r);
+                            if (it != g_queue.end()) {
+                                g_queue.erase(it);
+                                r.reply = "{\"ok\":false,\"lines\":[\"not run: no script ran it within 10 s (the pause menu holds them)\"]}";
+                                vhLog("pipe: %s: not run, no script tick within 10 s", r.line.c_str());
+                            } else g_doneCv.wait(lock, [&] { return r.done || g_stop.load(); });  // running now: it ends
+                        }
                     }
                     r.reply += "\n";
                     DWORD w;
@@ -97,8 +109,9 @@ void pipeStart(const std::wstring& name) {
     vhLog("pipe: listening on %ls ([pipe] on = 1 in ViceHook.ini)", name.c_str());
 }
 
-// The tick: each waiting line runs as a console line; its printed lines go back.
-void pipeTick() {
+// Each waiting line runs as a console line; its printed lines go back. Called from the console's script (console.cpp,
+// consoleMain), a script fiber: the frame tick ran them before 0.15.0, where every native was refused.
+void pipeRun() {
     std::deque<Request*> q;
     {
         std::lock_guard<std::mutex> lock(g_lock);

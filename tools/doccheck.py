@@ -1,0 +1,343 @@
+"""Checks the docs against the code.
+
+    python tools/doccheck.py                fail when something the code defines has no doc entry, and (when this checkout has
+                                            the release tags) when a "Since X" at the start of a lua-api.md row is not the first
+                                            release that has the function ("Since next" while no release has it)
+    python tools/doccheck.py selftest       check that the check fails for a missing entry and a wrong version
+    python tools/doccheck.py since-next V   turn every "Since next" into "Since V" (run it when you cut release V, then commit)
+    python tools/doccheck.py release V      the full check for a release V: no "Since next" left, and the functions no tag has
+                                            yet say "Since V" (tools/release.ps1 runs it)
+
+What it looks for:
+  - each Lua function bound in menu/luahost.cpp and menu/vh.lua, by name, in docs/lua-api.md
+  - each event the code raises by name (src, menu), in the Events part of docs/lua-api.md
+  - each ViceHook.ini key read with GetPrivateProfile*W, and each ViceMenu.ini key (menu.cpp savedFields, ini.get and ini.set),
+    by key name, in any doc
+  - each console command in src/console.cpp, by name, in docs/CONSOLE.md
+  - each table in the .md files: rows cut off from their header by a blank line show as plain text, not as a table
+  - no "Newer than X.Y.Z" in a file that carries version notes: the phrase is "Since X", and "Since next" while the release
+    has no number yet. A dry run on a temp copy turns "Since next" into a made-up release and checks the result, so the
+    step release.ps1 runs does not first show up during a real release.
+A thing that is meant to stay out of the docs goes in tools/doccheck-allow.txt: `kind name  why`, kind lua, event, ini or command.
+"""
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+LUA_TABLES = {"vh": "vh.", "draw": "vh.draw.", "json": "vh.json.", "store": "vh.store.", "audio": "vh.audio.", "hud": "vh.hud.",
+              "anim": "vh.anim.", "phone": "vh.phone.", "pause": "vh.pause.", "alert": "vh.alert."}
+
+
+def read(root, rel):
+    p = root / rel
+    return p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n") if p.exists() else ""
+
+
+def sources(root, *patterns):
+    for pat in patterns:
+        for p in sorted(root.glob(pat)):
+            yield p.read_text(encoding="utf-8", errors="replace")
+
+
+def lua_names(root):
+    out = set()
+    src = read(root, "menu/luahost.cpp")
+    for m in re.finditer(r"static const luaL_Reg (\w+)\[\]\s*=\s*\{(.*?)\{nullptr, nullptr\}\}", src, re.S):
+        if m.group(1) in LUA_TABLES:
+            out |= {LUA_TABLES[m.group(1)] + n for n in re.findall(r'\{"([A-Za-z_0-9]+)",', m.group(2))}
+    lua = read(root, "menu/vh.lua")
+    out |= {"vh." + n for n in re.findall(r"\bfunction vh\.([a-z_.]+)\(", lua)}
+    out |= {"vh." + n for n in re.findall(r"\bvh\.([a-z_.]+)\s*=\s*function", lua)}
+    return out
+
+
+def buffer_methods(root):
+    m = re.search(r"static const luaL_Reg buffer\[\]\s*=\s*\{(.*?)\{nullptr, nullptr\}\}", read(root, "menu/luahost.cpp"), re.S)
+    return set(re.findall(r'\{"([a-z_0-9]+)",', m.group(1))) if m else set()
+
+
+def events(root):
+    out = set()
+    for t in sources(root, "src/*.cpp", "menu/*.cpp", "menu/pages/*.cpp"):
+        out |= set(re.findall(r'\b(?:emit|eventEmit)\("([a-z_0-9]+)"', t))
+        for m in re.finditer(r'\b(?:emit|eventEmit)\([^;"]*"([a-z_0-9]+)"\s*:\s*"([a-z_0-9]+)"', t):
+            out |= {m.group(1), m.group(2)}
+    return {e for e in out if "." not in e and ":" not in e}
+
+
+def ini_keys(root):
+    out = set()
+    for t in sources(root, "src/*.cpp", "menu/*.cpp", "menu/*.h", "menu/pages/*.cpp"):
+        out |= {k for _, k in re.findall(r'GetPrivateProfile(?:Int|String)W\(L"([A-Za-z_0-9]+)", ?L"([A-Za-z_0-9]+)"', t)}
+        out |= {k for _, k in re.findall(r'ini\.(?:get|set)\("([a-z_]+)", ?"([A-Za-z_0-9]+)"', t)}
+    m = re.search(r"std::vector<Saved> savedFields\(\)\s*\{(.*?)\n\}", read(root, "menu/menu.cpp"), re.S)
+    if m:
+        out |= set(re.findall(r'\{"([A-Za-z_0-9]+)",', m.group(1)))
+    return out
+
+
+def commands(root):
+    t = read(root, "src/console.cpp")
+    return set(re.findall(r'cmd == "([A-Z0-9_]+)"', t)) | set(re.findall(r'upper\(t\[0\]\) == "([A-Z0-9_]+)"', t))
+
+
+def allowed(root):
+    out = set()
+    for line in read(root, "tools/doccheck-allow.txt").split("\n"):
+        w = line.split()
+        if len(w) >= 3 and not line.startswith("#"):
+            out.add((w[0], w[1]))
+    return out
+
+
+SEPARATOR = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def split_tables(root):
+    """`file:line` of each run of table rows that has no header and separator row above it (a blank line cut it off)."""
+    out = []
+    for p in sorted(root.glob("**/*.md")):
+        rel = p.relative_to(root).as_posix()
+        if rel.split("/")[0] in ("build", "dist", "node_modules", "vendor", "third_party"):
+            continue
+        lines = read(root, rel).split("\n")
+        fenced, i = False, 0
+        while i < len(lines):
+            if lines[i].lstrip().startswith("```"):
+                fenced = not fenced
+            if not fenced and lines[i].startswith("|"):
+                j = i
+                while j < len(lines) and lines[j].startswith("|"):
+                    j += 1
+                if j - i < 2 or not SEPARATOR.match(lines[i + 1]):
+                    out.append("%s:%d" % (rel, i + 1))
+                i = j
+                continue
+            i += 1
+    return out
+
+
+def check(root):
+    """The list of problems, each a line of text."""
+    root = pathlib.Path(root)
+    allow = allowed(root)
+    api = read(root, "docs/lua-api.md")
+    docs = "\n".join(read(root, p.relative_to(root).as_posix()) for p in sorted(root.glob("docs/*.md"))) + "\n" + read(root, "README.md")
+    problems = []
+    quoted = set(re.findall(r"\bvh(?:\.[a-z_0-9]+)+", api))
+    for n in sorted(lua_names(root)):
+        if n not in quoted and ("lua", n) not in allow:
+            problems.append("Lua function %s is bound in the code and not in docs/lua-api.md" % n)
+    section = api[api.find("`vh.buffer("):]
+    section = section[:section.find("\n## ")] if "\n## " in section else section
+    for n in sorted(buffer_methods(root)):
+        if not re.search(r"\b%s\b" % n, section) and ("lua", "buffer." + n) not in allow:
+            problems.append("Lua buffer method %s is bound in the code and not in the vh.buffer part of docs/lua-api.md" % n)
+    ev = api[api.find("## Events"):]
+    ev = ev[:ev.find("\n## ", 10)] if "\n## " in ev[10:] else ev
+    for n in sorted(events(root)):
+        if "`%s`" % n not in ev and ("event", n) not in allow:
+            problems.append("event %s is raised in the code and is not in the Events part of docs/lua-api.md" % n)
+    for n in sorted(ini_keys(root)):
+        if not re.search(r"`%s`|\b%s\s*=" % (re.escape(n), re.escape(n)), docs) and ("ini", n) not in allow:
+            problems.append("ini key %s is read in the code and named in no doc" % n)
+    console = read(root, "docs/CONSOLE.md")
+    for n in sorted(commands(root)):
+        if not re.search(r"\b%s\b" % n, console, re.I) and ("command", n.lower()) not in allow and ("command", n) not in allow:
+            problems.append("console command %s is in src/console.cpp and not in docs/CONSOLE.md" % n.lower())
+    for where in split_tables(root):
+        problems.append("%s: table rows with no header row above them (a blank line inside the table?)" % where)
+    return problems + left_behind(root)
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+
+
+def release_tags(root):
+    # tags HEAD contains: a tag only a fork has (v0.3.4, v0.3.5) is not a release
+    return [t for t in git(root, "tag", "--merged", "HEAD", "--sort=version:refname").split() if re.match(r"^v\d+\.\d+\.\d+$", t)]
+
+
+EXEMPT = ("CHANGELOG.md", "docs/release-notes/", "docs/compat/", "src/updates.cpp", "tests/oldsdk/", "tools/doccheck.py")
+TEXT = (".md", ".h", ".cpp", ".lua", ".txt", ".ps1", ".py", ".json", ".cs", ".rs", ".ts", ".c", ".zig")
+NEWER = re.compile(r"[Nn]ewer than (\d+\.\d+\.\d+)")
+NEXT = re.compile(r"(?<![`\"'])\b([Ss])ince next\b(?![`\"'])")  # `Since next` in backticks or quotes is the docs describing it
+
+
+def note_files(root):
+    """Tracked text files that carry version notes: all but the history (CHANGELOG, release notes, evidence)."""
+    out = git(root, "ls-files").split("\n")
+    if not any(out):  # not a git checkout
+        out = [p.relative_to(root).as_posix() for p in sorted(pathlib.Path(root).glob("**/*")) if p.is_file()]
+    return [f for f in out if f.endswith(TEXT) and not f.startswith(EXEMPT[1:5] + ("build/",)) and f not in EXEMPT]
+
+
+def left_behind(root):
+    """Each "Newer than X.Y.Z" still in a file that carries version notes."""
+    out = []
+    for rel in note_files(root):
+        for n, line in enumerate(read(root, rel).split("\n"), 1):
+            for m in NEWER.finditer(line):
+                out.append('%s:%d: "%s": the version note is "Since X" now, with X the release after %s ("Since next" while there is none)' % (rel, n, m.group(0), m.group(1)))
+    return out
+
+
+def since_next(root, version, files=None):
+    """Rewrite "Since next" as "Since VERSION" (and "since next" as "since VERSION"). The files it changed."""
+    changed = []
+    for rel in files if files is not None else note_files(root):
+        p = pathlib.Path(root) / rel
+        raw = p.read_bytes().decode("utf-8", errors="surrogateescape")
+        new = NEXT.sub(lambda m: m.group(1) + "ince " + version, raw)
+        if new != raw:
+            p.write_bytes(new.encode("utf-8", errors="surrogateescape"))
+            changed.append(rel)
+    return changed
+
+
+def first_releases(root):
+    """({Lua function: first release}, [release versions]) from the luahost.cpp and vh.lua of each release tag; None without the tags."""
+    tags = release_tags(root)
+    if len(tags) < 5:
+        return None
+    first = {}
+    for t in tags:
+        src = git(root, "show", t + ":menu/luahost.cpp")
+        names = set()
+        for m in re.finditer(r"static const luaL_Reg (\w+)\[\]\s*=\s*\{(.*?)\{nullptr, nullptr\}\}", src, re.S):
+            if m.group(1) in LUA_TABLES:
+                names |= {LUA_TABLES[m.group(1)] + n for n in re.findall(r'\{"([A-Za-z_0-9]+)",', m.group(2))}
+        lua = git(root, "show", t + ":menu/vh.lua")
+        names |= {"vh." + n for n in re.findall(r"\bfunction vh\.([a-z_.]+)\(", lua)}
+        for n in names:
+            first.setdefault(n, t[1:])
+    return first, [t[1:] for t in tags]
+
+
+def row_problems(api, first, bound, pending=None):
+    """(problems, rows checked) for the "Since X" at the start of a lua-api.md row. A function no release has yet is "Since next"
+    (or "Since PENDING" when that release is being cut)."""
+    problems, rows = [], 0
+    for line in api.split("\n"):
+        cells = line.split("|")
+        if not line.startswith("|") or len(cells) < 4:
+            continue
+        m = re.match(r"\s*Since (\d+\.\d+\.\d+|next)\b", cells[2])
+        if not m:
+            continue
+        for q in re.findall(r"`(vh(?:\.[a-z_0-9]+)+)", cells[1]):
+            want = first.get(q) or ((pending or "next") if q in bound else None)
+            if want is None:
+                continue
+            rows += 1
+            if m.group(1) != want:
+                problems.append("%s says Since %s in docs/lua-api.md, but %s (so Since %s)" % (
+                    q, m.group(1), "%s is the first release that has it" % want if q in first else "no release has it yet", want))
+    return problems, rows
+
+
+def versions(root, pending=None, api=None):
+    """(problems, rows checked, release tags) for the "Since X" at the start of a lua-api.md row; None when this checkout has no release tags."""
+    got = first_releases(root)
+    if got is None:
+        return None
+    first, rel = got
+    problems, rows = row_problems(api if api is not None else read(root, "docs/lua-api.md"), first, lua_names(root), pending)
+    return problems, rows, len(rel)
+
+
+def dry_run(root):
+    """Problems when "Since next" becomes a made-up release on a temp copy of the files that carry it."""
+    files = sorted({f for f in note_files(root) if NEXT.search(read(root, f))} | {"docs/lua-api.md"})
+    with tempfile.TemporaryDirectory() as d:
+        tmp = pathlib.Path(d)
+        for f in files:
+            (tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / f).write_bytes((pathlib.Path(root) / f).read_bytes())
+        since_next(tmp, "9.9.9", files)
+        left = [f for f in files if NEXT.search(read(tmp, f))]
+        problems = ["dry run: %s still says Since next after since-next" % f for f in left]
+        v = versions(root, pending="9.9.9", api=read(tmp, "docs/lua-api.md"))
+        if v:
+            problems += ["dry run: " + p for p in v[0]]
+    return problems
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        for rel, text in {
+            "menu/luahost.cpp": 'static const luaL_Reg vh[] = {{"hello", f}, {"bye", g}, {nullptr, nullptr}};\n'
+                                'static const luaL_Reg buffer[] = {{"i32", a}, {nullptr, nullptr}};\n'
+                                'x.emit("ev_one"); y.emit(on ? "ev_two" : "ev_three");',
+            "menu/vh.lua": "function vh.ui.thing(a) end",
+            "src/core.cpp": 'GetPrivateProfileIntW(L"debug", L"some_key", 0, p);',
+            "src/console.cpp": 'if (cmd == "SPIN") {}',
+            "docs/lua-api.md": "| f | d |\n|---|---|\n| `vh.hello()` | x |\n| `vh.ui.thing()` | x |\n`vh.buffer(` buf:i32\n## Events\n| e | d |\n|---|---|\n| `ev_one` | x |\n| `ev_two` | x |\n",
+            "docs/CONSOLE.md": "nothing here",
+            "README.md": "",
+        }.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        got = "\n".join(check(root))
+        for must in ("vh.bye", "ev_three", "some_key", "spin"):
+            assert must in got, (must, got)
+        assert "vh.hello" not in got and "ev_one" not in got and "vh.ui.thing" not in got and "i32" not in got, got
+        (root / "tools").mkdir(exist_ok=True)
+        (root / "tools/doccheck-allow.txt").write_text("lua vh.bye why\nevent ev_three why\nini some_key why\ncommand spin why\n", encoding="utf-8")
+        assert check(root) == [], check(root)
+        (root / "docs/split.md").write_text("| a | b |\n|---|---|\n| 1 | 2 |\n\n| 3 | 4 |\n", encoding="utf-8")
+        assert "docs/split.md:5" in "\n".join(check(root)), check(root)
+        (root / "docs/split.md").unlink()
+        # the phrase: "Newer than" is caught, "Since next" is rewritten (keeping CRLF and the case), the docs may describe it in backticks
+        (root / "docs/old.md").write_bytes(b"A row. Newer than 0.20.0. Also newer than 0.7.0.\r\n")
+        got = "\n".join(check(root))
+        assert "docs/old.md:1" in got and got.count("docs/old.md") == 2, got
+        (root / "docs/old.md").unlink()
+        (root / "docs/new.md").write_bytes(b"One. Since next. Two (since next).\r\nThe `Since next` in backticks stays, so does \"since next\".\r\n")
+        assert since_next(root, "0.29.0") == ["docs/new.md"]
+        assert (root / "docs/new.md").read_bytes() == b"One. Since 0.29.0. Two (since 0.29.0).\r\nThe `Since next` in backticks stays, so does \"since next\".\r\n"
+        assert since_next(root, "0.29.0") == []
+        (root / "docs/new.md").unlink()
+    # the rows: a function in a release says that release, one in none says next (or the release being cut)
+    api = "| f | d |\n|---|---|\n| `vh.old()` | Since 0.12.0. x |\n| `vh.fresh()` | Since next. x |\n| `vh.wrong()` | Since 0.13.0. x |\n| `vh.late()` | Since next. x |\n| `vh.plain()` | x |\n"
+    first, bound = {"vh.old": "0.12.0", "vh.wrong": "0.14.0", "vh.late": "0.15.0"}, {"vh.old", "vh.fresh", "vh.wrong", "vh.late", "vh.plain"}
+    got, rows = row_problems(api, first, bound)
+    assert rows == 4 and len(got) == 2 and "vh.wrong says Since 0.13.0" in got[0] and "vh.late says Since next" in got[1], got
+    got, rows = row_problems(api.replace("`vh.fresh()` | Since next", "`vh.fresh()` | Since 0.29.0").replace("`vh.late()` | Since next", "`vh.late()` | Since 0.15.0"), first, bound, "0.29.0")
+    assert len(got) == 1 and "vh.wrong" in got[0], got
+    print("doccheck selftest: ok")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["selftest"]:
+        selftest()
+        sys.exit(0)
+    if args[:1] == ["since-next"] and len(args) == 2 and re.match(r"^\d+\.\d+\.\d+$", args[1]):
+        for f in since_next(ROOT, args[1]):
+            print("doccheck: Since next is Since %s in %s" % (args[1], f))
+        sys.exit(0)
+    release = args[1] if args[:1] == ["release"] and len(args) == 2 and re.match(r"^\d+\.\d+\.\d+$", args[1]) else None
+    if args and not release:
+        sys.exit("usage: doccheck.py [selftest | since-next X.Y.Z | release X.Y.Z]")
+    problems = check(ROOT)
+    v = versions(ROOT, pending=release)
+    if v is None:
+        print("doccheck: versions skipped (this checkout has no release tags)")
+    else:
+        problems += v[0]
+        print("doccheck: versions checked: %d Since lines of docs/lua-api.md against %d release tags" % (v[1], v[2]))
+        if release:
+            problems += ["%s still says Since next: run python tools/doccheck.py since-next %s and commit it" % (f, release) for f in note_files(ROOT) if NEXT.search(read(ROOT, f))]
+        else:
+            problems += dry_run(ROOT)
+    for p in problems:
+        print("doccheck:", p)
+    print("doccheck:", "FAIL, %d problem(s)" % len(problems) if problems else "PASS")
+    sys.exit(1 if problems else 0)

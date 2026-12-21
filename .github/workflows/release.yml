@@ -63,20 +63,27 @@ jobs:
       - name: Build, test and pack
         shell: pwsh
         run: ./tools/release.ps1 $env:VERSION
-      # bin's two files and the loader DLL too, so one that another mod ships can be checked: gh attestation verify
+      # bin's files and the loader DLL too, so one that another mod ships can be checked: gh attestation verify
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             stage/bin/ViceHook.dll
             stage/bin/ViceMenu.asi
+            stage/bin/ViceLua.asi
+            stage/bin/ViceLuau.asi
+            stage/bin/ViceModSdk.asi
+            stage/bin/ViceJS.asi
+            build/Release/ViceHook.NET.asi
             build/loader/Release/xinput1_4.dll
+            build/Release/ViceHookKelvaroq.dll
             ViceHook-*.zip
+            vicehook-*.vsix
             vicehook-bundle.json
             examples/garage/dist/*.zip
       - name: Draft release
         shell: pwsh
         run: |
-          $files = (Get-ChildItem ViceHook-*.zip, ViceHook-*.zip.sha256, vicehook-bundle.json, vicehook-bundle.json.sha256, examples/garage/dist/*.zip, examples/garage/dist/*.zip.sha256).FullName
+          $files = (Get-ChildItem ViceHook-*.zip, ViceHook-*.zip.sha256, vicehook-*.vsix, vicehook-*.vsix.sha256, vicehook-bundle.json, vicehook-bundle.json.sha256, examples/garage/dist/*.zip, examples/garage/dist/*.zip.sha256).FullName
           # A dry run's tag does not exist, and a draft makes none
           $how = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { '--title', "DRY RUN v$env:VERSION (delete me)" } else { '--verify-tag', '--title', "ViceHook $env:VERSION" }
           gh release create $env:TAG --draft @how --notes-file build/release-page.md @files

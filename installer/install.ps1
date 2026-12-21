@@ -7,13 +7,16 @@
 #
 # The ViceHook.dll already in a folder is read (never loaded) and known by its SHA-256 or by its exports:
 #   an older official ViceHook   replaced
-#   another project's build      replaced (ACDevkit's fork, which Kerosene and others ship; VISE's shim; a rebuild),
-#                                naming the mod that probably put it there
+#   another project's build      replaced (ACDevkit's fork, which Kerosene and others ship; a rebuild), naming the
+#                                mod that probably put it there
 #   a newer ViceHook             kept, and the ViceMenu.asi beside it too
 #   not ViceHook at all          the folder is left as it is (another mod with the same file name)
 #   another project's build,     the folder is left as it is: Leonida Undead needs that ViceHook.dll
 #   beside ZombieMode.asi
-# -Replace replaces those last three too. A replaced file that isn't an official build (an unknown ViceMenu.asi too)
+#   VISE's own ViceHook.dll      the folder is left as it is: VISE runs its plugins (and its Kerosene) on it
+# -Replace replaces those last four too. VISE installed beside a layer's program (vise_core.dll) brings its own
+# ViceHook.dll, and two hooks in one layer crash the game: install.bat asks whether to skip that layer (Enter) or
+# install ViceHook there anyway (Y), and a run that can't ask skips it. VISE's files are never touched. A replaced file that isn't an official build (an unknown ViceMenu.asi too)
 # is first copied to the ViceHook-backup folder beside the mods folder, and left as it is when that copy can't be
 # made. A file turned off in VODKA's launcher (<file>.disabled or <file>.off beside it) is not added again.
 #
@@ -30,7 +33,15 @@
 # larp.exe and vodka.exe are looked for on every fixed drive and in your user folder, up to -Depth folders deep (it
 # can take a minute); a copy with no mods folder beside it (or beside its bin folder) is skipped, and named.
 #
-# Lua mods: install.bat -Mod <mod.zip> [-Mod <other.zip>] puts each mod (a zip made by a mod's tools\package.ps1:
+# The menu: Kerosene (github.com/ACDevkit/Kerosene) by default, or ViceMenu, or none. A new install asks once (Enter
+# picks Kerosene; -NoPrompt picks it without asking); -Menu Kerosene|ViceMenu|None picks for every folder. Without
+# -Menu a folder that has ViceMenu.asi keeps ViceMenu (Lua mods' pages show only there), and one with Kerosene.asi gets
+# the latest Kerosene. Kerosene is the latest full release on GitHub: its zip is checked against the release's
+# SHA256SUMS file, and only Kerosene.asi and the Kerosene folder are copied (never its ViceHook.dll or xinput1_4.dll).
+# Kerosene put in a folder that has ViceMenu.asi turns that off (ViceMenu.asi.off; -Menu ViceMenu turns it back on).
+# When Kerosene can't be downloaded or checked, ViceMenu is installed instead.
+#
+# Lua mods: install.bat -Mod <mod.zip>[,<other.zip>] puts each mod (a zip made by a mod's tools\package.ps1:
 # every file under scripts/<id>/) into scripts\<id>\ of every mods folder, and nothing else. Files the mod saved
 # there (its settings, a garage) stay; the mod's own files are replaced.
 #
@@ -53,10 +64,19 @@
 #   -Uninstall               remove what this installer put in each folder (ViceHook-installed.json; before 0.12.0,
 #                            the official builds there). A file changed since is kept, so are ViceMenu.ini and scripts\
 #   -Doctor                  check each folder and say what is wrong: a missing or unknown ViceHook.dll, a ViceMenu.asi
-#                            from another release, a second ViceHook, the loader in a mods folder, files turned off
+#                            from another release, a second ViceHook, the loader in a mods folder, files turned off,
+#                            and a plugin whose manifest (<name>.manifest.ini) asks for an export, a newer ViceHook or
+#                            a tool that isn't here
 #   -Toggle <files>          turn these files off in each folder (<file>.off, as VODKA's launcher does), or back on
-#   -Mod <zips>              install these Lua mods or mod packages instead of ViceHook
-#   -RemoveMod <ids>         remove these mod packages instead
+#   -Menu <name>             Kerosene, ViceMenu or None, for every folder (see above)
+#   -Mod <zips>              install these Lua mods or mod packages instead of ViceHook (VISE's .vmod too)
+#   -RemoveMod <ids>         remove these mod packages instead (a mod from the list too)
+#   -ListMods                show the mod list (projects.ethanaldrich.net/vicehook/mods/): links to each author's own
+#                            release, each entry approved, not checked by ViceHook
+#   -FromList <ids>          install these mods from the list: each author's release is downloaded and must have the
+#                            size and SHA-256 the list approved, then it goes in as -Mod would, or by the entry's copy
+#                            rules; -RemoveMod <id> takes it out again
+#   -ListUrl <list>          another list (a web address, a path or file://; a list on this PC may name files beside it)
 #   -Vicerpf <exe>, -GameDir <folder>, -MinFreeGB <n>   for a package's data\ (see above)
 #   -GetVicerpf              download the pinned vicerpf without asking; -NoPrompt never asks (refuses instead)
 #   -DryRun                  only say what it would do: the same lines and exit code as a real run, unless a copy
@@ -78,9 +98,14 @@
 [CmdletBinding()]
 param(
     [string[]]$Mod = @(),
+    [string[]]$FromList = @(),
+    [switch]$ListMods,
+    [string]$ListUrl = 'https://projects.ethanaldrich.net/vicehook/mods/list.json',
     [switch]$DryRun,
     [switch]$Update,
     [string]$UpdateUrl,
+    [ValidateSet('Kerosene', 'ViceMenu', 'None')][string]$Menu,
+    [string]$KeroseneUrl = 'https://api.github.com/repos/ACDevkit/Kerosene/releases/latest',  # a release, as GitHub's API gives it
     [switch]$Uninstall,
     [switch]$Doctor,
     [string[]]$Toggle = @(),
@@ -103,15 +128,15 @@ param(
     [switch]$GetVicerpf,
     [switch]$NoPrompt,
     [string]$VictoryHome = $env:VICTORY_HOME,
-    [string]$VicerpfUrl = 'https://github.com/0x000NULL/vicerpf/releases/download/v0.4.0/vicerpf-v0.4.0-windows-x64.zip',
-    [string]$VicerpfLoaderUrl = 'https://github.com/0x000NULL/vicerpf-modloader/releases/download/v0.1.0/vicerpf_mods.dll',
+    [string]$VicerpfUrl = 'https://github.com/0x000NULL/vicerpf/releases/download/v0.8.0/vicerpf-v0.8.0-windows-x64.zip',
+    [string]$VicerpfLoaderUrl = 'https://github.com/0x000NULL/vicerpf-modloader/releases/download/v0.2.2/vicerpf_mods.dll',
     [string[]]$GameProcess = @('game_scarlett_master', 'victory', 'larp', 'vodka', 'darner')  # a package waits for these to close
 )
 $ErrorActionPreference = 'Stop'
 # The vicerpf release a package's data\ is installed with when none is on this PC, and its zip's SHA-256. Since 0.4.0
-# its zip has no loader: vicerpf_mods.dll comes from vicerpf-modloader, the release vicerpf 0.4.0 names.
-$vicerpfPin = @{ Version = '0.4.0'; Sha256 = '6a3161dfe80466b796e583e94589dca2a98610c4bb42ef494fcf3df600ca86fa' }
-$loaderPin = @{ Version = '0.1.0'; Sha256 = '0d09b392b65ce32cadcd727a5a9a7bc158ed28572deb2f0e100a0cea0310ea69' }
+# its zip has no loader: vicerpf_mods.dll comes from vicerpf-modloader, the release vicerpf 0.8.0 names (0.2.2).
+$vicerpfPin = @{ Version = '0.8.0'; Sha256 = '01832a8eaa9ac4c40dca39d818ddb1c5ecaaa3ff6e1aca72c7783b735d853a5e' }
+$loaderPin = @{ Version = '0.2.2'; Sha256 = '2726fcc232bed54659b34a2b39702d8ca5a6cbfeb3ddfaee63c2ecf7b0229473' }
 if (-not $From) { $From = Join-Path $PSScriptRoot 'bin' }  # Windows PowerShell 5.1 has no $PSScriptRoot in param defaults
 
 # bin\ViceHook.dll and bin\ViceMenu.asi of every official release zip, by SHA-256
@@ -154,6 +179,42 @@ $official = @{
     '1372e4b93107c5b777c9a3487138db979b9ed206b645b4c93629211f5aae9a91' = 'ViceMenu.asi 0.13.0'
     '4bfb5c67614bfe3fec5e1b5da1c352cfd3c5c7eded48dd2e4204508f92c68402' = 'ViceHook.dll 0.13.0'
     '16badea83e360f43e26145fd1cc6352df958c4a32f386ba8c74852adcce494eb' = 'ViceMenu.asi 0.13.0'
+    'db1dd0e7248a0ffa6cf22029a7b07bd73363ca6309f4d92b6ab5569efecaf8bc' = 'ViceHook.dll 0.14.0'
+    'e627abaf4e553a9cfe54137c98b36c74e31efe78e32aad26a40fc3b53aa02a21' = 'ViceMenu.asi 0.14.0'
+    '48f5215d116c32734857488be31939f8078da29715a8c74aead255017aeb018b' = 'ViceHook.dll 0.14.2'
+    '6117da2c748f8b54a7ff1621b74d3d54a522243587fd71f9d61e1e58fc31ffba' = 'ViceMenu.asi 0.14.2'
+    '99c7584c4381bf463f88f0ce6383a20e886876a850101d4ae8f1b9108a49a8ef' = 'ViceHook.dll 0.15.0'
+    '696515500c8caf64f6768a4aa1e544e73565aa9ff064b941abfa22aa9e7878a3' = 'ViceMenu.asi 0.15.0'
+    'ea74e546445708fda0ff6e2e033a631b95e57891275e1d9d680488c04504acde' = 'ViceHook.dll 0.16.0'
+    '90be3ed5f1af560953f3a7a39920c6b580384e4e004500a3e8cf9f8bc1301984' = 'ViceMenu.asi 0.16.0'
+    '8d80252a8afabdb74e67cd1a5cebd384278a1b4f42485e7d0d3d976c1b71f404' = 'ViceHook.dll 0.17.0'
+    '5f234b64faa80f009cf1da25aa61e920b8283fc9dec2b2aa3a6207ceeec3c1f6' = 'ViceMenu.asi 0.17.0'
+    '70a7f0c6e589ae377051515c7a808461e6fd84297f98fac8ba2aca4f19060629' = 'ViceHook.dll 0.18.0'
+    'd273893bd0c229dca991299a7cc8a32e2259a0c02d15f4f0fdadd2985845cc15' = 'ViceMenu.asi 0.18.0'
+    '94ca6b73cba2758458484b5ae694b5912fc593fcf9daee14d278188276925c95' = 'ViceHook.dll 0.19.0'
+    'cead51835f0a6145f8a903b8f0990af1637ce55f1ae8cf2fd893d2ac776ebb1e' = 'ViceMenu.asi 0.19.0'
+    'f16a03e7bd13735acb4af59456485b8a8000900180034a5053b4ad982c46e681' = 'ViceHook.dll 0.20.0'
+    '776124cf4debfac84401d4dd68f134149568a7a5a08ceba1e670c29d945bb406' = 'ViceMenu.asi 0.20.0'
+    '5dd41587d97260af4be7daf5b0b491b25cae72ca09d2dda0dfa56dc504cd2b17' = 'ViceHook.dll 0.21.0'
+    '417f0fef523fd481452a6fd26dc19bad5b96911f1b47838c9822487c5922257a' = 'ViceMenu.asi 0.21.0'
+    'cd519c078012dac337229508ae917533e37f1762e4fa85199edf04ef9b22cf90' = 'ViceHook.dll 0.21.1'
+    '49c0d365bef3c60ab57b6ee93a8dc041a7eb937156a20608461d8013788dbe03' = 'ViceMenu.asi 0.21.1'
+    '89ef936661d8b86cdb10eff9716e91d8ad9b599ad12d68fa0cccf08dfc2536e9' = 'ViceHook.dll 0.22.0'
+    'e915dcfc40d1e54d52c92103146424277350d242b05cbb10e1084d789e9bbcb5' = 'ViceMenu.asi 0.22.0'
+    '30ff39265c84a909d1c6bac1f4067eb90e9ae11631fd5b9db6d762da1514224b' = 'ViceHook.dll 0.23.0'
+    '91afaf6641c64432444cca5ef5966146f980751783753843e07b6664e08a9bcc' = 'ViceMenu.asi 0.23.0'
+    'bd273938460b5717cbfe666119913b0a3a0713dc3504029b7fa80a3f3e9ef16c' = 'ViceHook.dll 0.24.0'
+    '4b735d3e5d8354b87d520e6448312b0b60c6958cbf4910633edf47623162ff80' = 'ViceMenu.asi 0.24.0'
+    '522cc3fda58973da3fcd277a20b66008f09cb92fcc9fe3f63b3e99c3539626e7' = 'ViceHook.dll 0.25.0'
+    'ba003d9bc6fa8ddcfabb3df7a0f1f509da91b28916cec577c45687faf4d877e2' = 'ViceMenu.asi 0.25.0'
+    '7fa334ed8c5074491f20e02967de9ca5b97489c12d2c0473b1195c2a40698596' = 'ViceHook.dll 0.26.0'
+    '797ef733bedb4e4574fe4882c2a0f8b90517c31849cd9aaf9803ff854102a250' = 'ViceMenu.asi 0.26.0'
+    'd4c4d6c1fcb475333e0c69ca615f4578bce6fbd7fb050ddc78d6c392b7152f97' = 'ViceHook.dll 0.27.0'
+    '373dfbf3a567db8f0d9e17dd4f159b856d2e6bc18e130ebc500eb1baf4594d45' = 'ViceMenu.asi 0.27.0'
+    'a14609433e11a1ed94643b05dbdca4d6532ffb1a6c8bb3133f79d75ada842acf' = 'ViceHook.dll 0.27.1'
+    'ca2f38dbd937b4e5ec127f63491cb07be1b4f42890af0a657a176c2b9bcd04a0' = 'ViceMenu.asi 0.27.1'
+    'da4a5764db08ca018e5f50c747fec3d836994f03fd14404fa42aca9a755d5ad4' = 'ViceHook.dll 0.28.1'
+    '16a8d026483c51e9a2d2f133d8690190ce1d77a815e4bbb84b9c38a7abb8529c' = 'ViceMenu.asi 0.28.1'
 }
 
 # Mods that ship their own ViceHook.dll, by the plugin they put beside it
@@ -313,6 +374,40 @@ function Read-ZipText([string]$zipPath, [string]$entry) {
         try { $r.ReadToEnd() } finally { $r.Dispose() }
     } finally { $zip.Dispose() }
 }
+# A file's SHA-256 read as a stream (a loose file can be a whole archive of gigabytes); $null when it can't be read
+function Get-FileSha256([string]$path) {
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create(); $st = [IO.File]::OpenRead($path)
+        try { [BitConverter]::ToString($sha.ComputeHash($st)).Replace('-', '') } finally { $st.Dispose(); $sha.Dispose() }
+    } catch { $null }
+}
+# The loose files a record lists under DIR\loose\ID, removed when they are still the ones put there (SKIP: paths kept
+# for the update that follows), and the folders left empty. The loose folder itself stays: vicerpf_mods.dll watches it
+# while the game runs. Returns $false when one could not be removed.
+function Remove-LooseFiles([string]$dir, [string]$id, $files, [string[]]$skip = @()) {
+    $root = Join-Path $dir "loose\$id"
+    $ok = $true; $kept = 0; $gone = 0
+    foreach ($f in @($files)) {
+        if ($skip -contains $f.file) { continue }
+        $to = Join-Path $root ($f.file.Replace('/', '\'))
+        if (-not [IO.File]::Exists($to)) { continue }
+        if ((Get-FileSha256 $to) -ne $f.sha256) { $kept++; continue }
+        try { if (-not $DryRun) { Remove-Item -LiteralPath $to -Force }; $gone++ } catch { $ok = $false }
+    }
+    if (-not $DryRun -and (Test-Dir $root)) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath $root)) {
+            if (-not @(Get-ChildItem -LiteralPath $d.FullName -Force)) { Remove-Item -LiteralPath $d.FullName -Force }
+        }
+    }
+    if ($kept) { Write-Host ("  loose\{0,-18} {1} changed since the package put them there: kept" -f $id, $kept) }
+    [pscustomobject]@{ Ok = $ok; Removed = $gone }
+}
+function Get-EntryBytes($zip, [string]$name) {
+    $ms = New-Object IO.MemoryStream
+    $st = $zip.GetEntry($name).Open()
+    try { $st.CopyTo($ms) } finally { $st.Dispose() }
+    , $ms.ToArray()
+}
 # A mod package (docs/PACKAGE.md): vicemod.json, then asi/, scripts/<id>/ and data/, each optional. Exits on a bad one.
 function Read-Package([string]$path, [string[]]$names) {
     try { $m = Read-ZipText $path 'vicemod.json' | ConvertFrom-Json } catch { Write-Host "$path`: vicemod.json is not valid JSON"; exit 1 }
@@ -325,31 +420,43 @@ function Read-Package([string]$path, [string[]]$names) {
     $asi = @($names | Where-Object { $_ -like 'asi/*' } | ForEach-Object { $_.Substring(4) })
     $notAsi = @($asi | Where-Object { [IO.Path]::GetExtension($_) -notin '.asi', '.dll' })
     if ($notAsi) { Write-Host "$path`: asi/$($notAsi[0]) is not an .asi or .dll"; exit 1 }
-    $ours = @($asi | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'xinput1_4.dll', 'vicerpf_mods.dll' })
+    $ours = @($asi | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'ViceLua.asi', 'ViceLuau.asi', 'ViceModSdk.asi', 'ViceJS.asi', 'xinput1_4.dll', 'vicerpf_mods.dll' })
     if ($ours) { Write-Host "$path`: a package never carries $($ours[0]) (ViceHook and the loaders come from their own releases)"; exit 1 }
     $scripts = [bool]@($names | Where-Object { $_ -like "scripts/$id/*" })
     if ($scripts -and $names -notcontains "scripts/$id/main.lua") { Write-Host "$path`: scripts/$id/ has no main.lua"; exit 1 }
-    $data = $null
-    if (@($names | Where-Object { $_ -like 'data/*' })) {
-        if ($names -notcontains 'data/vicerpf-mod.json') { Write-Host "$path`: data/ has no vicerpf-mod.json (vicerpf mod init writes it)"; exit 1 }
+    $data = $null; $loose = @()
+    $dataNames = @($names | Where-Object { $_ -like 'data/*' })
+    if ($dataNames -and $names -contains 'data/vicerpf-mod.json') {  # a vicerpf mod folder: rebuilt by vicerpf
         try { $data = (Read-ZipText $path 'data/vicerpf-mod.json' | ConvertFrom-Json).name } catch { }
         if (-not $data) { Write-Host "$path`: data/vicerpf-mod.json has no name"; exit 1 }
+    } elseif ($dataNames) {  # loose files, data/<mount>/<path>: read in place of the game's by vicerpf_mods.dll
+        $notMount = @($dataNames | Where-Object { $_ -notmatch '^data/[A-Za-z][A-Za-z0-9_]{0,14}/.' })
+        if ($notMount) {
+            Write-Host "$path`: $($notMount[0]) is not under data/<mount>/ (common, platform, update or g), and data/ has no vicerpf-mod.json"
+            exit 1
+        }
+        $loose = @($dataNames | ForEach-Object { $_.Substring(5) })
     }
-    if (-not ($asi -or $scripts -or $data)) { Write-Host "$path`: the package has nothing in asi/, scripts/$id/ or data/"; exit 1 }
+    if (-not ($asi -or $scripts -or $data -or $loose)) { Write-Host "$path`: the package has nothing in asi/, scripts/$id/ or data/"; exit 1 }
     [pscustomobject]@{ Path = $path; Id = $id; Name = $m.name; Version = $m.version; Count = $names.Count; Package = $true
-                       Scripts = $scripts; Asi = $asi; Data = $data }
+                       Scripts = $scripts; Asi = $asi; Data = $data; Loose = $loose }
 }
-# Other launchers' packages (docs/PACKAGE.md, "Other formats"): Keystone's mod.json and VISE's mods.json. Each becomes
-# a package of .asi files only, read from where they are in the zip. What ViceHook can't run is refused, with why.
+# Other launchers' packages (docs/PACKAGE.md, "Other formats"): Keystone's mod.json, VISE's mods.json and VISE's
+# one-folder package (vise.mod.json). Their .asi files go into the mods folder, read from where they are in the zip; a
+# mods.json Luau mod's scripts/*.luau and scripts/lib/*.luau go into scripts\ for ViceLuau; a vise.mod.json package
+# goes whole into packages\<id>\, where ViceLuau loads its entry. What ViceHook can't run is refused, with why.
 function Read-OtherPackage([string]$path, [string[]]$names) {
     $ks = @($names | Where-Object { $_ -match '^([^/]+/)?mod\.json$' })
     $vise = @($names | Where-Object { $_ -match '^([^/]+/)?mods\.json$' })
-    $file = if ($ks.Count -eq 1) { $ks[0] } elseif ($vise.Count -eq 1) { $vise[0] } else { return $null }
+    $one = @($names | Where-Object { $_ -match '^([^/]+/)?vise\.mod\.json$' })
+    $file = if ($ks.Count -eq 1) { $ks[0] } elseif ($vise.Count -eq 1) { $vise[0] } elseif ($one.Count -eq 1) { $one[0] } else { return $null }
     $top = $file.Substring(0, $file.Length - $file.Split('/')[-1].Length)  # '' or '<folder>/'
     if ($top -and @($names | Where-Object { -not $_.StartsWith($top) })) { return $null }
     $what = $file.Substring($top.Length)
     try { $m = Read-ZipText $path $file | ConvertFrom-Json } catch { Write-Host "$path`: $what is not valid JSON"; exit 1 }
     $plain = @($names | Where-Object { $_ -ne $file -and $_.Substring($top.Length) -notmatch '^(README|LICENSE|CHANGELOG)[^/]*$|\.(md|txt)$' })
+    $files = [ordered]@{}  # where in the mods folder -> its zip entry: files other than the .asi
+    if ($what -eq 'vise.mod.json') { return (Read-ViseFolder $path $names $file $top $m) }
     if ($what -eq 'mod.json') {  # Keystone (dazacode/keystone, docs/spec/mod-json.md)
         if ($m.spec -ne 1 -or $m.id -notmatch '^[a-z0-9-]+\.[a-z0-9-]+$' -or -not $m.name -or -not $m.version) {
             Write-Host "$path`: mod.json needs spec 1, an id (author.name), a name and a version"; exit 1
@@ -368,39 +475,194 @@ function Read-OtherPackage([string]$path, [string[]]$names) {
         if ($m.schema -ne 'vise.mod_package.v1' -or $m.id -notmatch '^[A-Za-z0-9_-]{1,64}$' -or -not $m.name -or -not $m.version) {
             Write-Host "$path`: mods.json needs schema vise.mod_package.v1, an id, a name and a version"; exit 1
         }
-        $luau = @($names | Where-Object { $_ -like '*.luau' })
-        if ($luau -or "$($m.type)" -eq 'luau') { Write-Host "$path`: $($m.id) is a Luau mod, which needs VISE's Luau runtime. Not installed."; exit 1 }
-        $entries = @($m.files | ForEach-Object { "$top$_" })
+        # A Luau mod (docs/luau-cookbook.md: files lists scripts/<name>.luau and scripts/lib/<module>.luau): ViceLuau runs
+        # it from scripts\, the same place
+        $listed = @($m.files | Where-Object { $_ } | ForEach-Object { "$_" })
+        $luau = @($listed | Where-Object { $_ -like '*.luau' })
+        $odd = @($luau | Where-Object { $_ -notmatch '^scripts/(lib/)?[A-Za-z0-9_.-]+\.luau$' -or $_ -match '\.\.' -or $names -notcontains "$top$_" })
+        if ($odd) { Write-Host "$path`: $($odd[0]) is not a scripts/<name>.luau or scripts/lib/<name>.luau in the zip. Not installed."; exit 1 }
+        foreach ($l in $luau) { $files[$l.Replace('/', '\')] = "$top$l" }
+        $entries = @($listed | Where-Object { $_ -notlike '*.luau' } | ForEach-Object { "$top$_" })
         $id = $m.id
     }
     $bad = @($entries | Where-Object { [IO.Path]::GetExtension($_) -notin '.asi', '.dll' -or $names -notcontains $_ })
-    if (-not $entries -or $bad) { Write-Host "$path`: $(if ($bad) { "$($bad[0]) is not an .asi or .dll in the zip" } else { 'no plugin file is named' })"; exit 1 }
-    $rest = @($plain | Where-Object { $_ -notin $entries })
+    if ((-not $entries -and -not $files.Count) -or $bad) { Write-Host "$path`: $(if ($bad) { "$($bad[0]) is not an .asi or .dll in the zip" } else { 'no plugin file is named' })"; exit 1 }
+    $rest = @($plain | Where-Object { $_ -notin $entries -and $_ -notin @($files.Values) })
     if ($rest) { Write-Host "$path`: $($rest[0]) is beside the plugin, and this installer places only the plugin. Not installed."; exit 1 }
     $from = @{}
     foreach ($e in $entries) { $from[$e.Split('/')[-1]] = $e }
-    $ours = @($from.Keys | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'xinput1_4.dll', 'vicerpf_mods.dll' })
+    $ours = @($from.Keys | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'ViceLua.asi', 'ViceLuau.asi', 'ViceModSdk.asi', 'ViceJS.asi', 'xinput1_4.dll', 'vicerpf_mods.dll' })
     if ($ours) { Write-Host "$path`: a package never carries $($ours[0]) (ViceHook and the loaders come from their own releases)"; exit 1 }
     [pscustomobject]@{ Path = $path; Id = $id; Name = $m.name; Version = $m.version; Count = $names.Count; Package = $true
+                       Scripts = $false; Asi = @($from.Keys); AsiFrom = $from; Data = $null; Files = $files }
+}
+# VISE's one-folder package (docs/modding-guide.md, "One-folder packages"): vise.mod.json (schema vise.mod.v1) on top of
+# a folder named by its id, an entry .luau, and plugins it lists. The folder goes to packages\<id>\ as it is, but for
+# the listed .asi files, which go into the mods folder as every plugin does (.so files are for Linux and stay out).
+function Read-ViseFolder([string]$path, [string[]]$names, [string]$file, [string]$top, $m) {
+    $id = "$($m.id)"
+    $stem = $id.Split('.')[0].ToLower()
+    if ($m.schema -ne 'vise.mod.v1' -or $id -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' -or $id -match '\.\.|\.$' -or
+        $stem -in 'lib', 'examples', 'con', 'prn', 'aux', 'nul' -or $stem -match '^(com|lpt)[1-9]$') {
+        Write-Host "$path`: vise.mod.json needs schema vise.mod.v1 and an id VISE takes (letters, digits, ., _ and -)"; exit 1
+    }
+    if ($top -and $top -ne "$id/") { Write-Host "$path`: the folder is $($top.TrimEnd('/')) and vise.mod.json's id is ${id}: VISE needs them the same. Not installed."; exit 1 }
+    $entry = "$($m.entry)"
+    if ($entry -notmatch '\.luau$' -or $entry -match '\.\.|:|^[/\\]' -or $names -notcontains "$top$entry") {
+        Write-Host "$path`: its entry, $entry, is not a .luau file in the package. Not installed."; exit 1
+    }
+    $plugins = @($m.plugins | Where-Object { $_ } | ForEach-Object { "$_" })
+    $bridge = @($plugins | Where-Object { [IO.Path]::GetFileNameWithoutExtension($_).ToLower() -replace '^lib' -in 'vise-menu', 'vise-luau', 'vise-vfs', 'vise-mnk' })
+    if ($bridge) { Write-Host "$path`: $($bridge[0]) has the name of one of VISE's own bridges, which VISE refuses too. Not installed."; exit 1 }
+    $from = @{}; $files = [ordered]@{}
+    foreach ($p in $plugins) {
+        if ($p -match '\.\.|:|^[/\\]' -or [IO.Path]::GetExtension($p) -notin '.asi', '.so') { Write-Host "$path`: $p in plugins is not an .asi or .so in the package. Not installed."; exit 1 }
+        if ($names -notcontains "$top$p") { Write-Host "  $p is in vise.mod.json's plugins but not in the package: left out, as VISE does"; continue }
+        if ($p -like '*.asi') { $from[$p.Split('/')[-1]] = "$top$p" }
+    }
+    foreach ($n in $names) {
+        $rel = $n.Substring($top.Length)
+        if (-not $rel -or $n.EndsWith('/') -or $rel -in $plugins) { continue }
+        if ($rel -match '\.\.|:') { Write-Host "$path`: $n is not a plain path in the package. Not installed."; exit 1 }
+        $files["packages\$id\$($rel.Replace('/', '\'))"] = $n
+    }
+    $ours = @($from.Keys | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'ViceLua.asi', 'ViceLuau.asi', 'ViceModSdk.asi', 'ViceJS.asi', 'xinput1_4.dll', 'vicerpf_mods.dll' })
+    if ($ours) { Write-Host "$path`: a package never carries $($ours[0]) (ViceHook and the loaders come from their own releases)"; exit 1 }
+    [pscustomobject]@{ Path = $path; Id = $id; Name = $(if ($m.name) { $m.name } else { $id }); Version = "$($m.version)"; Count = $names.Count
+                       Package = $true; Scripts = $false; Asi = @($from.Keys); AsiFrom = $from; Data = $null; Files = $files }
+}
+# VISE's .vmod (schema vise.vmod.v1, letilav0/VISE scripts/vise-manage.py): a zip with vmod.json on top, whose files
+# list gives every other file's SHA-256. Only plugins\<file>.asi or .dll become a package here; the rest needs VISE.
+function Read-Vmod([string]$path, [string[]]$names) {
+    try { $m = Read-ZipText $path 'vmod.json' | ConvertFrom-Json } catch { Write-Host "$path`: vmod.json is not valid JSON"; exit 1 }
+    if ($m.schema -ne 'vise.vmod.v1') { return $null }
+    if ($m.id -notmatch '^[a-z0-9]+(-[a-z0-9]+)*$' -or $m.id.Length -gt 64 -or -not $m.name -or -not $m.version -or -not $m.files) {
+        Write-Host "$path`: vmod.json needs an id (lowercase letters, digits and -), a name, a version and its files"; exit 1
+    }
+    $payload = @($names | Where-Object { $_ -ne 'vmod.json' })
+    $listed = @($m.files.PSObject.Properties | ForEach-Object Name)
+    $odd = @($payload | Where-Object { $_ -notin $listed }) + @($listed | Where-Object { $_ -notin $payload })
+    if ($odd) { Write-Host "$path`: $($odd[0]) is in the zip or in vmod.json's files, not both. Not installed."; exit 1 }
+    $zip = [IO.Compression.ZipFile]::OpenRead($path)
+    try { $bad = @($payload | Where-Object { (Get-Sha256 (Get-EntryBytes $zip $_)) -ne $m.files.$_ }) } finally { $zip.Dispose() }
+    if ($bad) { Write-Host "$path`: $($bad[0])'s SHA-256 is not the one vmod.json gives. Not installed."; exit 1 }
+    $deps = @($m.depends | Where-Object { $_ })
+    if ($deps) { Write-Host "$path`: $($m.id) needs $($deps -join ', ') first, which this installer can't check. Not installed."; exit 1 }
+    foreach ($p in $payload) {
+        $why = if ($p -like 'scripts/*') { "a Luau script, which needs VISE's Luau runtime" }
+               elseif ($p -like 'mods/stream/*') { "a file for VISE's file overlay (vise-vfs)" }
+               elseif ($p -like 'plugins/locales/*') { "a VISE menu translation" }
+               elseif ($p -notmatch '^plugins/[^/]+\.(asi|dll)$') { 'not a plugin' }
+        if ($why) { Write-Host "$path`: $p is $why. Not installed."; exit 1 }
+    }
+    $from = @{}
+    foreach ($p in $payload) { $from[$p.Split('/')[-1]] = $p }
+    $ours = @($from.Keys | Where-Object { $_ -in 'ViceHook.dll', 'ViceMenu.asi', 'ViceLua.asi', 'ViceLuau.asi', 'ViceModSdk.asi', 'ViceJS.asi', 'xinput1_4.dll', 'vicerpf_mods.dll', 'vise_core.dll' })
+    if ($ours) { Write-Host "$path`: a package never carries $($ours[0]) (ViceHook and the loaders come from their own releases)"; exit 1 }
+    [pscustomobject]@{ Path = $path; Id = $m.id; Name = $m.name; Version = $m.version; Count = $names.Count; Package = $true
                        Scripts = $false; Asi = @($from.Keys); AsiFrom = $from; Data = $null }
 }
-$mods = @()
+# install.bat starts this script with -File, which hands -Mod a.zip,b.zip over as one string
+$Mod = @($Mod | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$FromList = @($FromList | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$RemoveMod = @($RemoveMod | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+
+# The mod list (docs/PACKAGE.md, "From the mod list"): link-only entries, each its author's own release with the size
+# and SHA-256 approved. -ListMods shows it; -FromList <ids> downloads each entry, checks it and installs it as -Mod
+# would. A list on this PC (a path or file:// address) may name files on this PC too; one from the web, only GitHub
+# release downloads.
+$listEntries = @()
+if ($ListMods -or $FromList) {
+    $local = $ListUrl -notmatch '^https?://'
+    try {
+        if ($local) {
+            $listPath = if ($ListUrl -match '^file:') { ([Uri]$ListUrl).LocalPath } else { (Resolve-Path -LiteralPath $ListUrl).Path }
+            $listText = [IO.File]::ReadAllText($listPath)
+        } else {
+            $wc = New-Object Net.WebClient; $wc.Headers['User-Agent'] = 'ViceHook'; $wc.Encoding = [Text.Encoding]::UTF8
+            $listText = $wc.DownloadString($ListUrl)
+        }
+        $list = $listText | ConvertFrom-Json
+    } catch { Write-Host "The mod list could not be read from $ListUrl ($($_.Exception.Message)). Nothing was changed."; exit 1 }
+    if ($list.schema -ne 1 -or $null -eq $list.mods) { Write-Host "$ListUrl is not a mod list (schema 1). Nothing was changed."; exit 1 }
+    $listDir = if ($local) { Split-Path $listPath } else { $null }
+    if ($ListMods) {
+        Write-Host "Mod list ($ListUrl): links to each author's own release, not checked by ViceHook."
+        foreach ($e in @($list.mods)) { Write-Host ("  {0,-24} {1} {2} by {3}: {4}" -f $e.id, $e.name, $e.version, $e.author, $e.summary) }
+        if (-not $FromList) { exit 0 }
+    }
+    $never = 'ViceHook.dll', 'ViceMenu.asi', 'ViceLua.asi', 'xinput1_4.dll', 'vicerpf_mods.dll', 'Kerosene.asi'
+    foreach ($id in $FromList) {
+        $e = @($list.mods | Where-Object { $_.id -eq $id })[0]
+        if (-not $e) { Write-Host "$id is not in the mod list. Nothing was changed. (-ListMods shows it.)"; exit 1 }
+        $url = "$($e.url)"
+        $okUrl = $url -match '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[^/?#]+/[^/?#]+$'
+        if (-not $okUrl -and $local -and $url -notmatch '^[a-z]+://' -and $url -notmatch '\.\.') { $okUrl = $true; $url = Join-Path $listDir $url }
+        if (-not $okUrl) { Write-Host "$id`: its download is not a GitHub release file ($($e.url)). Nothing was changed."; exit 1 }
+        if ("$($e.sha256)" -notmatch '^[0-9a-f]{64}$' -or [long]$e.size -lt 1) { Write-Host "$id`: the list gives no size and SHA-256 for it. Nothing was changed."; exit 1 }
+        try {
+            $bytes = if ($url -match '^https://') { $wc = New-Object Net.WebClient; $wc.Headers['User-Agent'] = 'ViceHook'; $wc.DownloadData($url) } else { [IO.File]::ReadAllBytes($url) }
+        } catch { Write-Host "$id`: $($e.url) could not be downloaded ($($_.Exception.Message)). Nothing was changed."; exit 1 }
+        $got = (Get-Sha256 $bytes).ToLower()
+        if ($bytes.Length -ne [long]$e.size -or $got -ne $e.sha256) {
+            Write-Host "$id`: the download is not the file the list approved ($($bytes.Length) bytes, SHA-256 $got; the list has $($e.size) and $($e.sha256)). Nothing was changed."; exit 1
+        }
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) "ViceHook-list-$PID"
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        $zipPath = Join-Path $tmpDir "$id.zip"
+        [IO.File]::WriteAllBytes($zipPath, $bytes)
+        Write-Host "$($e.name) $($e.version) by $($e.author), from the mod list: $($e.url) (size and SHA-256 checked; not checked by ViceHook)"
+        if (-not @($e.copy)) { $Mod += $zipPath; continue }  # a Lua mod zip or a mod package: -Mod reads it
+        # Copy rules, as the list gives them: a file to a name, or a folder (from ending in /) to a folder
+        if ($id -notmatch '^[A-Za-z0-9_-]{1,64}$') { Write-Host "$id is not a package id. Nothing was changed."; exit 1 }
+        $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+        # some zips made on Windows store \ between folders: matched as /, read by their own name
+        $byName = [ordered]@{}
+        try { foreach ($x in @($zip.Entries | Where-Object { $_.Name })) { $byName[$x.FullName.Replace('\', '/')] = $x.FullName } } finally { $zip.Dispose() }
+        $names = @($byName.Keys)
+        if (@($names | Where-Object { $_ -match '(^|/)\.\.(/|$)|:|^/' }).Count) { Write-Host "$id`: its zip has a path that leaves its folder. Nothing was changed."; exit 1 }
+        $files = [ordered]@{}  # path in the mods folder -> entry
+        foreach ($c in @($e.copy)) {
+            $from, $to = "$($c.from)", "$($c.to)"
+            $hits = if ($from.EndsWith('/')) { @($names | Where-Object { $_.StartsWith($from) } | ForEach-Object { @{ e = $_; t = $to + $_.Substring($from.Length) } }) }
+                    elseif ($names -contains $from) { @(@{ e = $from; t = $to }) } else { @() }
+            if (-not $hits) { Write-Host "$id`: $from is not in its zip. Nothing was changed."; exit 1 }
+            foreach ($h in $hits) {
+                $t2 = $h.t.Replace('/', '\')
+                if (-not $t2 -or $t2 -match '(^|\\)\.\.(\\|$)|:|^\\' -or $t2.EndsWith('\')) { Write-Host "$id`: $($h.t) leaves the mods folder. Nothing was changed."; exit 1 }
+                if ($t2.Split('\')[-1] -in $never) { Write-Host "$id`: it would put $($t2.Split('\')[-1]) in the mods folder, which comes from its own release. Nothing was changed."; exit 1 }
+                $files[$t2] = $byName[$h.e]
+            }
+        }
+        $asi = [ordered]@{}; $other = [ordered]@{}
+        foreach ($k in $files.Keys) { if ($k -notmatch '\\' -and $k -match '\.(asi|dll)$') { $asi[$k] = $files[$k] } else { $other[$k] = $files[$k] } }
+        $listEntries += [pscustomobject]@{ Path = $zipPath; Id = $id; Name = "$($e.name)"; Version = "$($e.version)"; Count = $names.Count; Package = $true
+                                        Scripts = $false; Asi = @($asi.Keys); AsiFrom = $asi; Files = $other; Data = $null }
+    }
+}
+$mods = @($listEntries)
 foreach ($z in $Mod) {
     if (-not (Test-Path -LiteralPath $z -PathType Leaf)) { Write-Host "No file $z"; exit 1 }
     $full = (Resolve-Path -LiteralPath $z).Path
-    $zip = [IO.Compression.ZipFile]::OpenRead($full)
-    try { $names = @($zip.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+    # Nerr's .vmod has the same name as VISE's but no published format: only VISE's is read
+    $nerr = "$z is a .vmod that isn't VISE's (no vmod.json with schema vise.vmod.v1), as Nerr's are. Those can't be installed yet."
+    try {
+        $zip = [IO.Compression.ZipFile]::OpenRead($full)
+        try { $names = @($zip.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+    } catch { Write-Host $(if ($z -like '*.vmod') { $nerr } else { "$z is not a zip" }); exit 1 }
     if (@($names | Where-Object { $_ -match '(^|/)\.\.(/|$)|\\|:' }).Count) { Write-Host "$z has a path that leaves its folder: refused"; exit 1 }
     if ($names -contains 'vicemod.json') { $mods += Read-Package $full $names; continue }
+    if ($names -contains 'vmod.json' -and ($o = Read-Vmod $full $names)) { $mods += $o; continue }
+    if ($z -like '*.vmod') { Write-Host $nerr; exit 1 }
     if ($o = Read-OtherPackage $full $names) { $mods += $o; continue }
     $ids = @($names | ForEach-Object { if ($_ -match '^scripts/([A-Za-z0-9_-]+)/[^:\\]+$') { $Matches[1] } else { '' } } | Sort-Object -Unique)
     $bad = $ids.Count -ne 1 -or -not $ids[0] -or ($names -notcontains "scripts/$($ids[0])/main.lua")
-    if ($bad) { Write-Host "$z is not a Lua mod zip (every file under scripts/<id>/, with scripts/<id>/main.lua) nor a mod package (vicemod.json, Keystone's mod.json or VISE's mods.json on top)"; exit 1 }
+    if ($bad) { Write-Host "$z is not a Lua mod zip (every file under scripts/<id>/, with scripts/<id>/main.lua) nor a mod package (vicemod.json, Keystone's mod.json, VISE's mods.json or vise.mod.json on top)"; exit 1 }
     $mods += [pscustomobject]@{ Path = $full; Id = $ids[0]; Count = $names.Count; Package = $false; Scripts = $true; Asi = @(); Data = $null }
 }
 
-if ($Mod -and $RemoveMod) { Write-Host 'Give -Mod or -RemoveMod, not both.'; exit 1 }
-$modes = @(@{ Mod = [bool]$Mod; RemoveMod = [bool]$RemoveMod; Update = [bool]($Update -or $UpdateUrl); Uninstall = [bool]$Uninstall
+if (($Mod -or $FromList) -and $RemoveMod) { Write-Host 'Give -Mod or -RemoveMod, not both.'; exit 1 }
+$modes = @(@{ Mod = [bool]($Mod -or $FromList); RemoveMod = [bool]$RemoveMod; Update = [bool]($Update -or $UpdateUrl); Uninstall = [bool]$Uninstall
               Doctor = [bool]$Doctor; Toggle = [bool]$Toggle }.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object { "-$($_.Key)" })
 if ($modes.Count -gt 1) { Write-Host "Give one of $($modes -join ', '), not more."; exit 1 }
 foreach ($n in $Toggle) {
@@ -551,6 +813,24 @@ function Add-Order([string]$layer, [string[]]$order) {
         Add-Target $label $m
     }
 }
+# A layer with VISE beside its program (vise_core.dll): VISE loads its own ViceHook.dll, so ours in mods\ makes two hooks
+# and the game crashes. TRUE to install there anyway: the user typed Y. A run that can't ask skips it. Uninstall and
+# -Doctor always go on (they only remove or read ViceHook's own files). VICEHOOK_INSTALL_TEST_ANSWER stands in for the
+# typed answer in tests/installtest.ps1.
+$viseAnswers = @{}  # folder -> the answer already given, so a folder is asked once
+function Test-Vise([string]$dir) {
+    if ($Uninstall -or $Doctor -or -not [IO.File]::Exists((Join-Path $dir 'vise_core.dll'))) { return $true }
+    if ($viseAnswers.Contains($dir)) { return $viseAnswers[$dir] }
+    $q = "VISE is in $dir. Enter skips this layer, or type Y to install ViceHook anyway"
+    $a = if ($null -ne $env:VICEHOOK_INSTALL_TEST_ANSWER) { Write-Host "$q`: $env:VICEHOOK_INSTALL_TEST_ANSWER"; $env:VICEHOOK_INSTALL_TEST_ANSWER }
+         elseif ($ask) { Read-Host $q }
+    if ("$a" -match '^\s*y') {
+        Write-Host "Installing ViceHook in $dir anyway. VISE's own ViceHook.dll loads there too, so VISE's plugins may stop working in this layer, and the game can crash at start. Run install.bat -Uninstall to take ViceHook out again."
+        return ($viseAnswers[$dir] = $true)
+    }
+    Write-Host "Skipped $dir`: VISE is installed there with its own ViceHook.dll, and two hooks in one layer crash the game. Nothing of VISE's was changed."
+    ($viseAnswers[$dir] = $false)
+}
 function Write-LoaderNote([string]$dir) {
     if (Test-Loader (Read-Bytes (Join-Path $dir 'xinput1_4.dll'))) {
         Write-Host "$dir has the ViceHook loader (xinput1_4.dll). It loads mods\ViceHook.dll, so it starts this ViceHook as well; a layer that loads its own mods doesn't need it (install.bat -RemoveLoader `"$dir`")."
@@ -571,21 +851,24 @@ $larpHome = $null  # larp's own mods folder, the last in every larp.exe's order
 $vodkas = 0
 if (Test-Dir $LocalAppData) {
     # VIctory keeps its data in VICTORY_HOME when that is set
-    if (-not (Test-Dir $VictoryHome) -and (Test-Dir (Join-Path $LocalAppData 'victory'))) { Add-Target 'VIctory' (Join-Path $LocalAppData 'victory\mods') }
+    if (-not (Test-Dir $VictoryHome) -and (Test-Dir (Join-Path $LocalAppData 'victory')) -and (Test-Vise (Join-Path $LocalAppData 'victory'))) {
+        Add-Target 'VIctory' (Join-Path $LocalAppData 'victory\mods')
+        Write-LoaderNote (Join-Path $LocalAppData 'victory')
+    }
     if (-not (Test-Dir $DarnerHome) -and (Test-Dir (Join-Path $LocalAppData 'darner'))) {
         Add-Target 'darner' (Join-Path $LocalAppData 'darner\mods')
     }
     if (Test-Dir (Join-Path $LocalAppData 'larp')) { $larpHome = Join-Path $LocalAppData 'larp\mods' }
     # VODKA's setup installs it here, where the search below doesn't look (it skips AppData). VODKA loads the extra
     # folder first; a new install goes beside vodka.exe, where Kerosene's loader looks too.
-    if ([IO.File]::Exists((Join-Path $LocalAppData 'VODKA\vodka.exe'))) {
+    if ([IO.File]::Exists((Join-Path $LocalAppData 'VODKA\vodka.exe')) -and (Test-Vise (Join-Path $LocalAppData 'VODKA'))) {
         Add-Order 'VODKA' (Join-Path $LocalAppData 'VODKA\mods'), $extra, $lmd
         Write-LoaderNote (Join-Path $LocalAppData 'VODKA')
         $vodkas++
     }
 }
 if (Test-Dir $DarnerHome) { Add-Target 'darner' (Join-Path $DarnerHome 'mods') }
-if (Test-Dir $VictoryHome) { Add-Target 'VIctory' (Join-Path $VictoryHome 'mods') }
+if ((Test-Dir $VictoryHome) -and (Test-Vise $VictoryHome)) { Add-Target 'VIctory' (Join-Path $VictoryHome 'mods') }
 
 # larp.exe and vodka.exe: a breadth-first walk, skipping system folders and links.
 if (-not $SearchRoot) {
@@ -606,6 +889,7 @@ while ($queue.Count) {
         $exe = Join-Path $dir $name
         if (-not [IO.File]::Exists($exe)) { continue }
         $layer = if ($name -eq 'vodka.exe') { 'VODKA' } else { 'larp' }
+        if (-not (Test-Vise $dir)) { continue }
         # The mods folder beside the exe and, for an exe in bin\ (larp's layout), the one beside bin\, which larp loads
         # first. Only where that mods folder exists: copies of the exe (backups, build folders) have none.
         $beside = @(Join-Path $dir 'mods')
@@ -616,7 +900,7 @@ while ($queue.Count) {
         Write-LoaderNote $dir
         if ($layer -eq 'larp') {
             $larps += $dir
-            if ([IO.File]::Exists((Join-Path $dir 'ViceHook.dll'))) {
+            if ([IO.File]::Exists((Join-Path $dir 'ViceHook.dll')) -and -not [IO.File]::Exists((Join-Path $dir 'vise_core.dll'))) {
                 Write-Host "Warning: $dir\ViceHook.dll, beside larp.exe (where Riptide puts it), can load instead of the one in mods: move it out of that folder."
             }
         }
@@ -639,6 +923,11 @@ if ($files -and -not $larps -and (Test-Dir $LocalAppData) -and (Test-Dir (Join-P
     Write-Host "No larp.exe found. larp loads the mods folders beside its program first: if a mod put a ViceHook.dll there, run install.bat -ModsFolder <that folder>."
 }
 
+if (-not $targets.Count -and @($viseAnswers.Values | Where-Object { -not $_ }).Count) {
+    Write-Host ""
+    Write-Host "Nothing installed: the layers found have VISE, and they were skipped (see above)."
+    exit 0
+}
 if (-not $targets.Count) {
     Write-Host ""
     Write-Host "No layer found. Run the game once under your layer, or name the mods folder: install.bat -ModsFolder <folder>"
@@ -646,12 +935,81 @@ if (-not $targets.Count) {
 }
 
 $row = '  {0,-16} {1}'
-function Get-EntryBytes($zip, [string]$name) {
-    $ms = New-Object IO.MemoryStream
-    $st = $zip.GetEntry($name).Open()
-    try { $st.CopyTo($ms) } finally { $st.Dispose() }
-    , $ms.ToArray()
+# The latest full release of Kerosene: its zip, checked against the release's SHA256SUMS, read into memory once.
+# Returns the version and the files a mods folder gets (Kerosene.asi and Kerosene\...), or $null after saying why.
+$kerosene = $null
+function Get-Kerosene {
+    if ($script:kerosene) { return $script:kerosene }
+    if ($script:kerosene -eq $false) { return $null }
+    $why = $null
+    try {
+        $wc = New-Object Net.WebClient
+        $wc.Headers['User-Agent'] = 'ViceHook'
+        $rel = $wc.DownloadString($KeroseneUrl) | ConvertFrom-Json
+        # Two zips per release (larp, victory-darner) whose Kerosene files are the same; they differ in Ashton's installers
+        $asset = @($rel.assets | Where-Object { $_.name -match '^Kerosene-(.+)-(victory-darner|larp)\.zip$' } | Sort-Object { $_.name -notlike '*-victory-darner.zip' })[0]
+        $sums = @($rel.assets | Where-Object { $_.name -match '^Kerosene-.+-SHA256SUMS\.txt$' })[0]
+        if ($rel.prerelease -or $rel.draft) { $why = "release $($rel.tag_name) is not a full release" }
+        elseif (-not $asset -or -not $sums) { $why = "release $($rel.tag_name) has no Kerosene zip and SHA256SUMS file by the names this installer knows" }
+        else {
+            $ver = $asset.name -replace '^Kerosene-(.+)-(victory-darner|larp)\.zip$', '$1'
+            $bytes = $wc.DownloadData($asset.browser_download_url)
+            $want = @($wc.DownloadString($sums.browser_download_url) -split "`n" | ForEach-Object {
+                if ($_.Trim() -match '^([0-9A-Fa-f]{64}) +\*?(.+)$' -and $Matches[2] -eq $asset.name) { $Matches[1].ToUpper() } })[0]
+            $got = Get-Sha256 $bytes
+            if ($got -ne $want) { $why = "$($asset.name)'s SHA-256 is $got, not the $want of its SHA256SUMS file" }
+            else {
+                $zip = New-Object IO.Compression.ZipArchive (New-Object IO.MemoryStream (, $bytes))
+                try {
+                    $names = @($zip.Entries | ForEach-Object FullName)
+                    $files = [ordered]@{}  # path in the mods folder -> bytes
+                    if (@($names | Where-Object { $_ -match '(^|/)\.\.(/|$)|\\|:|^/' }).Count) { $why = "$($asset.name) has a path that leaves its folder" }
+                    else {
+                        foreach ($e in @($zip.Entries | Where-Object { $_.Name -and ($_.FullName -eq 'mods/Kerosene.asi' -or $_.FullName -like 'mods/Kerosene/*') })) {
+                            $files[$e.FullName.Substring(5).Replace('/', '\')] = Get-EntryBytes $zip $e.FullName
+                        }
+                        if (-not $files.Contains('Kerosene.asi')) { $why = "$($asset.name) has no mods/Kerosene.asi" }
+                    }
+                } finally { $zip.Dispose() }
+            }
+        }
+    } catch { $why = "it could not be downloaded from $KeroseneUrl ($($_.Exception.Message))" }
+    if ($why) {
+        Write-Host "Kerosene was not installed: $why. ViceMenu is installed instead."
+        $script:kerosene = $false
+        return $null
+    }
+    Write-Host "Kerosene v$ver from github.com/ACDevkit/Kerosene ($($asset.name), SHA-256 checked)"
+    $script:kerosene = [pscustomobject]@{ Version = $ver; Files = $files }
+    $script:kerosene
 }
+# Kerosene's files into the mods folder DIR. Returns the ones placed (file, sha256) for ViceHook-installed.json, or
+# $null when one was not.
+function Install-Kerosene([string]$dir, $k) {
+    $would = if ($DryRun) { 'would be ' } else { '' }
+    $to = Join-Path $dir 'Kerosene.asi'
+    if ([IO.File]::Exists("$to.disabled") -or [IO.File]::Exists("$to.off")) { Write-Host ($row -f 'Kerosene.asi', "kept off (turned off here), Kerosene not updated"); return , @() }
+    $placed = @(); $count = 0
+    try {
+        foreach ($n in $k.Files.Keys) {
+            $b = $k.Files[$n]
+            $h = Get-Sha256 $b
+            $out = Join-Path $dir $n
+            $old = Read-Bytes $out
+            if ($null -eq $old -or (Get-Sha256 $old) -ne $h) {
+                if (-not $DryRun) {
+                    New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+                    [IO.File]::WriteAllBytes($out, $b)
+                }
+                $count++
+            }
+            $placed += [ordered]@{ file = $n; sha256 = $h }
+        }
+    } catch { Write-Host ($row -f 'Kerosene', "NOT installed (in use? close the game and run this again): $_"); return $null }
+    Write-Host ($row -f 'Kerosene', $(if ($count) { "v$($k.Version): $count of its $($k.Files.Count) files ${would}copied" } else { "v$($k.Version), already this version" }))
+    , $placed
+}
+
 # A package's three parts into the mods folder DIR, and its record ViceHook-mods\<id>.json there. Returns $false when a
 # part was not installed.
 function Install-Package([string]$dir, $m) {
@@ -660,7 +1018,7 @@ function Install-Package([string]$dir, $m) {
     $parent = [IO.Path]::GetDirectoryName($dir)
     $bak = if ($parent) { Join-Path $parent 'ViceHook-backup' } else { Join-Path $LocalAppData 'ViceHook-backup' }
     Write-Host "  $($m.Name) $($m.Version) ($($m.Id)):"
-    $record = [ordered]@{ id = $m.Id; name = $m.Name; version = $m.Version; asi = @(); scripts = $m.Scripts; data = $m.Data }
+    $record = [ordered]@{ id = $m.Id; name = $m.Name; version = $m.Version; asi = @(); scripts = $m.Scripts; data = $m.Data; loose = @() }
     $zip = [IO.Compression.ZipFile]::OpenRead($m.Path)
     try {
         foreach ($a in $m.Asi) {
@@ -681,6 +1039,28 @@ function Install-Package([string]$dir, $m) {
             } catch { $state = 'NOT installed (in use? no access?)'; $ok = $false }
             Write-Host ($row -f $a, "$state (not checked by ViceHook; SHA-256 $h)")
         }
+        if ($m.Files -and $m.Files.Count) {
+            # a mod-list entry's other files (its config folder beside the plugin), each recorded so -RemoveMod takes it out
+            $record.files = @()
+            $n = 0; $changedFiles = 0
+            foreach ($f in $m.Files.Keys) {
+                $to = Join-Path $dir $f
+                $b = Get-EntryBytes $zip $m.Files[$f]
+                $h = Get-Sha256 $b
+                $old = Read-Bytes $to
+                try {
+                    if ($null -eq $old -or (Get-Sha256 $old) -ne $h) {
+                        if ($null -ne $old) { $null = Backup-File $bak $f.Replace('\', '_') $old }
+                        if (-not $DryRun) { New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null; [IO.File]::WriteAllBytes($to, $b) }
+                        $changedFiles++
+                    }
+                    $record.files += [ordered]@{ file = $f; sha256 = $h }
+                    $n++
+                } catch { Write-Host ($row -f $f, 'NOT installed (in use? no access?)'); $ok = $false }
+            }
+            $top = @($m.Files.Keys | ForEach-Object { $_.Split('\')[0] } | Sort-Object -Unique) -join ', '
+            Write-Host ($row -f $top, "$would$changedFiles of $n $(if ($n -eq 1) { 'file' } else { 'files' }) written$(if ($changedFiles -lt $n) { ' (the rest already these files)' })")
+        }
         if ($m.Scripts) {
             $to = Join-Path $dir "scripts\$($m.Id)"
             $state = if (Test-Dir $to) { 'updated (its saved files kept)' } else { 'added' }
@@ -694,7 +1074,33 @@ function Install-Package([string]$dir, $m) {
                 } catch { $state = 'NOT installed (a file in use?)'; $ok = $false }
             }
             Write-Host ("  scripts\{0,-18} {1}" -f $m.Id, $(if ($state -like "NOT*") { $state } else { "$would$state" }))
-            if (-not (Test-Path -LiteralPath (Join-Path $dir 'ViceMenu.asi'))) { Write-Host "  No ViceMenu.asi here: install ViceHook too, or the Lua part won't run" }
+            if (-not (Test-Path -LiteralPath (Join-Path $dir 'ViceMenu.asi')) -and -not (Test-Path -LiteralPath (Join-Path $dir 'ViceLua.asi'))) { Write-Host "  No ViceMenu.asi or ViceLua.asi here: install ViceHook too, or the Lua part won't run" }
+        }
+        if ($m.Loose) {
+            # loose files: copied to loose\<id>\<mount>\<path>; vicerpf_mods.dll reads them in place of the game's, nothing
+            # rebuilt. An update first takes out the last version's files it no longer has.
+            $to = Join-Path $dir "loose\$($m.Id)"
+            $state = if (Test-Dir $to) { 'updated' } else { 'added' }
+            $old = Join-Path $dir "ViceHook-mods\$($m.Id).json"
+            if ([IO.File]::Exists($old)) {
+                try { $prev = @(([IO.File]::ReadAllText($old) | ConvertFrom-Json).loose) } catch { $prev = @() }
+                if ($prev) { $null = Remove-LooseFiles $dir $m.Id $prev $m.Loose }
+            }
+            try {
+                foreach ($f in $m.Loose) {
+                    $out = Join-Path $to ($f.Replace('/', '\'))
+                    if (-not $DryRun) {
+                        New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("data/$f"), $out, $true)
+                        $record.loose += [ordered]@{ file = $f; sha256 = (Get-FileSha256 $out) }
+                    }
+                }
+            } catch { $state = 'NOT installed (a file in use?)'; $ok = $false }
+            $what = if ($state -like 'NOT*') { $state } else { "$would$state, $($m.Loose.Count) files read in place of the game's" }
+            Write-Host ("  loose\{0,-18} {1}" -f $m.Id, $what)
+            if (-not [IO.File]::Exists((Join-Path $dir 'vicerpf_mods.dll'))) {
+                Write-Host "  No vicerpf_mods.dll here: loose files need vicerpf's mod loader, 0.2.0 or newer (github.com/0x000NULL/vicerpf-modloader)"
+            }
         }
         if ($m.Data) {
             $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($dir))
@@ -750,9 +1156,31 @@ function Remove-Package([string]$dir, [string]$id) {
         try { if (-not $DryRun) { Remove-Item -LiteralPath $to -Force }; Write-Host ($row -f $a.file, "${would}removed") }
         catch { Write-Host ($row -f $a.file, 'NOT removed (in use?)'); $ok = $false }
     }
+    if (@($r.files)) {
+        $gone = 0; $kept = 0
+        foreach ($f in @($r.files)) {
+            $to = Join-Path $dir $f.file
+            $b = Read-Bytes $to
+            if ($null -eq $b) { continue }
+            if ((Get-Sha256 $b) -ne $f.sha256) { $kept++; continue }  # changed since: the player's own edit
+            try { if (-not $DryRun) { Remove-Item -LiteralPath $to -Force }; $gone++ } catch { $ok = $false }
+        }
+        if (-not $DryRun) {  # folders the files left empty
+            foreach ($d in @($r.files | ForEach-Object { Split-Path (Join-Path $dir $_.file) } | Sort-Object -Unique -Descending { $_.Length })) {
+                while ($d.Length -gt $dir.Length -and (Test-Dir $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d -Force; $d = Split-Path $d }
+            }
+        }
+        $top = @($r.files | ForEach-Object { $_.file.Split('\')[0] } | Sort-Object -Unique) -join ', '
+        Write-Host ($row -f $top, "$would$gone $(if ($gone -eq 1) { 'file' } else { 'files' }) removed$(if ($kept) { ", $kept kept (changed since)" })")
+    }
     if ($r.scripts -and (Test-Dir (Join-Path $dir "scripts\$id"))) {
         try { if (-not $DryRun) { Remove-Item -LiteralPath (Join-Path $dir "scripts\$id") -Recurse -Force }; Write-Host ("  scripts\{0,-18} {1}" -f $id, "${would}removed, with what the mod saved there") }
         catch { Write-Host ("  scripts\{0,-18} NOT removed (a file in use?)" -f $id); $ok = $false }
+    }
+    if (@($r.loose)) {
+        $res = Remove-LooseFiles $dir $id $r.loose
+        if (-not $res.Ok) { Write-Host ("  loose\{0,-18} NOT all removed (a file in use?)" -f $id); $ok = $false }
+        else { Write-Host ("  loose\{0,-18} {1}{2} files removed" -f $id, $would, $res.Removed) }
     }
     if ($r.data) {
         if ($DryRun) { Write-Host ($row -f 'data', "would be removed by vicerpf mod uninstall ($($r.data))") }
@@ -793,6 +1221,10 @@ function Uninstall-Here([string]$dir) {
         catch { Write-Host ($row -f $f.file, 'NOT removed (in use? close the game and run this again)'); $ok = $false }
     }
     if ($ok -and -not $DryRun -and [IO.File]::Exists($recFile)) { Remove-Item -LiteralPath $recFile -Force }
+    if (-not $DryRun -and (Test-Dir "$dir\Kerosene")) {  # its folders, once empty (Kerosene's own settings stay)
+        @(Get-ChildItem -LiteralPath "$dir\Kerosene" -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath "$dir\Kerosene") |
+            Where-Object { -not @(Get-ChildItem -LiteralPath $_.FullName -Force).Count } | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    }
     if (Test-Path -LiteralPath (Join-Path $dir 'ViceMenu.ini')) { Write-Host ($row -f 'ViceMenu.ini', 'kept (your settings), and scripts\: delete them by hand to start over') }
     $ok
 }
@@ -852,6 +1284,10 @@ function Doctor-Here([string]$dir) {
         if ($d.Name -eq 'xinput1_4.dll') { Say $d.Name 'the loader goes beside the layer''s program, not in a mods folder' $true }
     }
     $recFile = Join-Path $dir 'ViceHook-installed.json'
+    if ([IO.File]::Exists((Join-Path $dir 'Kerosene.asi'))) {
+        $kv = $(try { ([IO.File]::ReadAllText($recFile) | ConvertFrom-Json).kerosene } catch { $null })
+        Say 'Kerosene.asi' $(if ($kv) { "Kerosene v$kv (install.bat put it here)" } else { 'Kerosene (not from install.bat)' })
+    }
     if ([IO.File]::Exists($recFile)) {
         try {
             foreach ($f in @(([IO.File]::ReadAllText($recFile) | ConvertFrom-Json).files)) {
@@ -863,7 +1299,39 @@ function Doctor-Here([string]$dir) {
     foreach ($o in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(asi|dll)\.(off|disabled)$' })) {
         Say $o.Name 'turned off'
     }
+    # A plugin's manifest (<name>.manifest.ini beside <name>.asi): what it needs, as ViceHook checks it before it loads one
+    $hookPe = $(if (($hb = Read-Bytes (Join-Path $dir 'ViceHook.dll'))) { Get-PeInfo $hb })
+    foreach ($m in @(Get-ChildItem -LiteralPath $dir -File -Filter '*.manifest.ini' -ErrorAction SilentlyContinue)) {
+        $asi = $m.Name -replace '\.manifest\.ini$', '.asi'
+        if (-not [IO.File]::Exists((Join-Path $dir $asi))) { continue }
+        $vals = @{}
+        $inPlugin = $false
+        foreach ($line in [IO.File]::ReadAllLines($m.FullName)) {
+            if ($line -match '^\s*\[(.+)\]\s*$') { $inPlugin = $Matches[1].Trim() -eq 'plugin'; continue }
+            if ($inPlugin -and $line -match '^\s*([A-Za-z_]+)\s*=\s*(.*?)\s*$') { $vals[$Matches[1].ToLower()] = $Matches[2] }
+        }
+        $why = @()
+        if ($vals.min_vicehook -and $hookPe -and $hookPe.Version -ne 'unknown') {
+            if ([version]($vals.min_vicehook) -gt [version]($hookPe.Version)) { $why += "needs ViceHook $($vals.min_vicehook) or newer (this is $($hookPe.Version))" }
+        }
+        $missing = @(@($vals.exports -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Where-Object { $hookPe -and $hookPe.Names -notcontains $_ })
+        if ($missing) { $why += "needs $(if ($missing.Count -gt 1) { 'exports' } else { 'the export' }) $($missing -join ', '), which this ViceHook doesn't have" }
+        foreach ($t in @($vals.tools -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            $at = @((Join-Path $dir $t))
+            if ($t -eq 'vicerpf.exe') { $at += @((Join-Path $env:LOCALAPPDATA 'ViceHook\vicerpf\vicerpf.exe'), (Join-Path $dir 'vicerpf\vicerpf.exe')) }
+            if (-not (@($at | Where-Object { [IO.File]::Exists($_) }) -or (Get-Command $t -CommandType Application -ErrorAction SilentlyContinue))) {
+                $why += "needs $t, which isn't here (the mods folder, beside ViceHook.dll or on PATH)"
+            }
+        }
+        if ($why) { Say $asi "won't load: it $($why -join '; it ')" $true } else { Say $asi 'has what its manifest needs' }
+    }
     $script:doctorProblems
+}
+
+# The menu of a folder that has none yet: asked once, Kerosene by default
+$default = if ($Menu) { $Menu } else { 'Kerosene' }
+if (-not $Menu -and $files -and $ask -and @($targets.Keys | Where-Object { -not ([IO.File]::Exists("$_\ViceMenu.asi") -or [IO.File]::Exists("$_\Kerosene.asi")) })) {
+    $default = switch -Regex (Read-Host 'Menu: Kerosene (default) / ViceMenu / none') { '^\s*v' { 'ViceMenu' } '^\s*n' { 'None' } default { 'Kerosene' } }
 }
 
 $changed = @()
@@ -909,13 +1377,24 @@ foreach ($dir in @($targets.Keys)) {
             } catch { $state = 'NOT installed (a file in use?)'; $failed++ } finally { $zip.Dispose() }
         }
         Write-Host ("  scripts\{0,-18} {1} ({2} files)" -f $m.Id, $state, $m.Count)
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'ViceMenu.asi'))) { Write-Host "  No ViceMenu.asi here: install ViceHook too, or the mod won't run" }
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'ViceMenu.asi')) -and -not (Test-Path -LiteralPath (Join-Path $dir 'ViceLua.asi'))) { Write-Host "  No ViceMenu.asi or ViceLua.asi here: install ViceHook too, or the mod won't run" }
     }
+
+    # This folder's menu (-Menu; else the one it has, ViceMenu first, so an update keeps Lua mods running; else the
+    # default) and the files of bin\ it gets
+    $menuHere = if ($Menu) { $Menu } elseif ([IO.File]::Exists("$dir\ViceMenu.asi")) { 'ViceMenu' } elseif ([IO.File]::Exists("$dir\Kerosene.asi")) { 'Kerosene' } else { $default }
+    $k = if ($files -and $menuHere -eq 'Kerosene') { Get-Kerosene }
+    if ($menuHere -eq 'Kerosene' -and -not $k) { $menuHere = 'ViceMenu' }
+    # shortcut: a dry run doesn't rename, so it still says ViceMenu.asi is turned off; fine for a preview
+    if ($files -and $Menu -eq 'ViceMenu' -and -not [IO.File]::Exists("$dir\ViceMenu.asi") -and [IO.File]::Exists("$dir\ViceMenu.asi.off")) {
+        if (-not (Toggle-Here $dir 'ViceMenu.asi')) { $failed++ }
+    }
+    $here = @($files | Where-Object { $menuHere -eq 'ViceMenu' -or $_.Name -ne 'ViceMenu.asi' })
 
     # What the ViceHook.dll here is, when it is neither this one nor an official build: $kind names it, $guess says
     # whose it probably is, and $hold, when set, keeps the folder as it is (its $held files count as not installed)
     $have = @{}  # file name -> the bytes of the file of that name here
-    foreach ($f in $files) { $have[$f.Name] = Read-Bytes (Join-Path $dir $f.Name) }
+    foreach ($f in $here) { $have[$f.Name] = Read-Bytes (Join-Path $dir $f.Name) }
     $old = $have['ViceHook.dll']
     $kind = $guess = $who = $hold = $null
     if ($null -ne $old -and ($h = Get-Sha256 $old) -ne $new['ViceHook.dll'] -and -not $official[$h]) {
@@ -925,7 +1404,7 @@ foreach ($dir in @($targets.Keys)) {
         elseif ($pe.Names -notcontains 'getHookVersion') {  # mimilopa's VIceHook.dll, for one: on NTFS the same name
             $kind = "not ViceHook but another mod's file of the same name"
             $hold = "Kept as it is: the ViceHook.dll here is not ViceHook but another mod's file of the same name. install.bat -Replace installs ViceHook here anyway."
-            $held = $files.Count
+            $held = $here.Count
         }
         # shortcut: trusts the version a build reports, so a build claiming a higher one is kept until -Replace
         elseif ($v -ne 'unknown' -and $mine -ne 'unknown' -and [version]$v -gt [version]$mine) {
@@ -937,7 +1416,7 @@ foreach ($dir in @($targets.Keys)) {
         else {
             # Official 0.3.2 has no getPadState; the fork's 0.3.2 builds do. Official never had 0.3.3 to 0.3.5 (Kerosene 0.12's is 0.3.5)
             $kind = if ($v -in '0.3.3', '0.3.4', '0.3.5' -or ($v -eq '0.3.2' -and $pe.Names -contains 'getPadState')) { "a build of ACDevkit's fork (ViceHook $v)" }
-                    elseif ($pe.Names -like 'vise_compat*') { "VISE's compatibility shim" }
+                    elseif ($pe.Names -like 'vise_compat*') { "VISE's own ViceHook" }
                     elseif ($v -ne 'unknown' -and $versions -contains $v) { "a rebuild of ViceHook $v" }
                     elseif ($v -ne 'unknown') { "an unofficial ViceHook $v" }
                     else { 'an unofficial ViceHook (version unknown)' }
@@ -948,7 +1427,11 @@ foreach ($dir in @($targets.Keys)) {
             else { $guess = 'left by a mod you removed?'; $who = "a mod's" }
             if ($asi -contains 'ZombieMode.asi') {
                 $hold = "Kept as it is: ZombieMode.asi (Leonida Undead) needs its own ViceHook.dll, which ViceMenu can't run on. install.bat -Replace installs ViceHook here anyway, and ZombieMode then stops loading."
-                $held = $files.Count
+                $held = $here.Count
+            }
+            elseif ($pe.Names -like 'vise_compat*') {
+                $hold = "Kept as it is: the ViceHook.dll here is VISE's own, which VISE runs its plugins on. install.bat -Replace installs ViceHook here anyway, after a backup."
+                $held = $here.Count
             }
         }
     }
@@ -963,7 +1446,7 @@ foreach ($dir in @($targets.Keys)) {
     $noHook = $false
     $placed = @()        # files copied here this run, with what was there before ($null: nothing): put back if a later one fails
     $broke = $false      # a file of this folder could not be copied
-    foreach ($f in $files) {
+    foreach ($f in $here) {
         $to = Join-Path $dir $f.Name
         $bytes = $have[$f.Name]
         $note = $null
@@ -1016,10 +1499,21 @@ foreach ($dir in @($targets.Keys)) {
             } catch { Write-Host ($row -f (Split-Path $p[0] -Leaf), 'NOT put back: it is the new one now') }
         }
     }
-    # What is here now, for -Uninstall: every file of bin\, when each one is this release's
-    if ($files -and -not $DryRun -and -not $broke -and (Test-Dir $dir) -and
-        -not @($files | Where-Object { $null -eq ($b = Read-Bytes (Join-Path $dir $_.Name)) -or (Get-Sha256 $b) -ne $new[$_.Name] }).Count) {
-        $rec = [ordered]@{ version = $mine; files = @($files | ForEach-Object { [ordered]@{ file = $_.Name; sha256 = $new[$_.Name] } }) }
+    # Kerosene, once ViceHook.dll is in place; then ViceMenu.asi, if here, is turned off: two menus would both open
+    $kfiles = @()
+    if ($k -and -not $broke -and -not $noHook) {
+        $kfiles = Install-Kerosene $dir $k
+        if ($null -eq $kfiles) { $failed++; $broke = $true }
+        else {
+            if ($kfiles -and -not $DryRun) { $did = $true }
+            if ([IO.File]::Exists("$dir\ViceMenu.asi") -and -not (Toggle-Here $dir 'ViceMenu.asi')) { $failed++ }
+        }
+    }
+    # What is here now, for -Uninstall: every file of bin\ (and Kerosene's), when each one is this release's
+    if ($here -and -not $DryRun -and -not $broke -and (Test-Dir $dir) -and
+        -not @($here | Where-Object { $null -eq ($b = Read-Bytes (Join-Path $dir $_.Name)) -or (Get-Sha256 $b) -ne $new[$_.Name] }).Count) {
+        $rec = [ordered]@{ version = $mine; menu = $menuHere; files = @($here | ForEach-Object { [ordered]@{ file = $_.Name; sha256 = $new[$_.Name] } }) + $kfiles }
+        if ($kfiles) { $rec.kerosene = $k.Version }
         [IO.File]::WriteAllText((Join-Path $dir 'ViceHook-installed.json'), ($rec | ConvertTo-Json -Depth 3))
     }
     # The layers load every .dll in a mods folder, a second ViceHook too
@@ -1101,5 +1595,5 @@ if ($changed -and -not $DryRun -and -not $failed) {
     Write-Host "`nLike ViceHook? A star on GitHub helps other players find it: https://github.com/0x000NULL/vicehook"
 }
 elseif (-not $failed -and $RemoveMod) { Write-Host "Nothing changed: no folder has $($RemoveMod -join ', ')." }
-elseif (-not $failed) { Write-Host "Nothing changed: every folder already has this version$(if ($newer) { ' or a newer one' })." }
+elseif (-not $failed -and -not $DryRun) { Write-Host "Nothing changed: every folder already has this version$(if ($newer) { ' or a newer one' })." }
 if ($failed) { Write-Host "$failed file(s) not installed: see above."; exit 1 }

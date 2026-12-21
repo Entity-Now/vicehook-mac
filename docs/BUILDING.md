@@ -77,14 +77,19 @@ Every run also:
 `-Publish` runs on main only. It fetches main and checks that HEAD is `origin/main` and that `build.yml` passed on
 it. A tag `vX.Y.Z` that already exists, here or on origin, must be on HEAD. Then it makes the tag and pushes it. It
 waits for the workflow, downloads the draft's files and checks each one's attestation and `.sha256`. Those files
-then get tested in game. After that, `-Finish` publishes the draft and adds the two SHA-256 to
-`installer/install.ps1` on main. It pushes each template to its template repo as one commit, "From ViceHook X.Y.Z".
+then get tested in game, in the release pass ([TESTING.md](TESTING.md)). After that, `-Finish -Pass <file>` takes
+that pass's record. It refuses unless the record is for the draft zip's ViceHook.dll, with every setup clean and no
+crash file. Then it publishes the draft and adds the two SHA-256 to `installer/install.ps1` on main. It pushes each template to its template repo as one commit, "From ViceHook X.Y.Z".
 The repos are made on first use. The originals live here, so change the templates in ViceHook and never in their
 repos. [CONTRIBUTING.md](../CONTRIBUTING.md) has what a pull request needs.
 
 ## Generators
 
-- `python tools/gen_natives.py` regenerates `sdk/inc/natives.h` and `src/native_table.inc` from `data/`.
+- `python tools/gen_natives.py` regenerates `sdk/inc/natives.h` and `src/native_table.inc` from `data/`: the NativeDB, with
+  the names in `data/native-names.json` over it ([NATIVE-NAMES.md](NATIVE-NAMES.md)). After a change, run `python tools/abi.py write`,
+  `luanatives.py`, `csnatives.py`, `jsnatives.py`, `rustsys.py`, `vscodenatives.py` and `simgen.py`, and copy `sdk/inc/natives.h`
+  and `sdk/sim/names.inc` into `template/SDK`. `python tools/nativenames.py check` fails on a name that breaks the rules in
+  NATIVE-NAMES.md; CI runs it.
 - `python tools/storylist.py STORYFLOW.json` regenerates `menu/storylist.h` from the save editor's story data.
 - `python tools/landmarks.py ZDATB MISSIONS.tsv SCRIPTS.md` regenerates `menu/landmarks.h`.
   `python tools/perflist.py VEHPARTS.json` regenerates `menu/perflist.h`. Each script says where its inputs come
@@ -95,6 +100,59 @@ repos. [CONTRIBUTING.md](../CONTRIBUTING.md) has what a pull request needs.
   [natives page](https://projects.ethanaldrich.net/vicehook/natives.html) from `data/natives-1794606036.json`. The
   build runs it. The `nativedb_page` target writes `build/natives.html`. It writes it again whenever the data or the
   script changes.
+- `python tools/apidocs.py [OUT]` builds the site's
+  [API reference](https://projects.ethanaldrich.net/vicehook/api.html): `api.html` and the pages in `api/`, under
+  `build/site` by default. There is a page for each export, made from `sdk/abi/exports.txt` and the comments in
+  `sdk/inc/main.h`, a page for each Lua `vh` function, from `tools/vh.d.lua` and `docs/lua-api.md`, and the cookbook.
+  `apidocs.py check` fails when an export or a `vh` function has no page or nothing says what it does. CI runs it.
+- `python tools/doccheck.py` checks the docs against the code. It fails when a Lua function, an event, an ini key (ViceHook.ini or
+  ViceMenu.ini) or a console command in the code has no entry in the docs. With the release tags in the checkout it also fails when a
+  `Since` at the start of a row in `docs/lua-api.md` is not the first release that has the function. It also fails when rows of a
+  table in any `.md` file lost their header row to a blank line, which shows them as plain text, and on any `Newer than X.Y.Z` left
+  in a file (the phrase is `Since X`). A thing that is meant to stay out of the docs goes in `tools/doccheck-allow.txt`, with the
+  reason. CI runs it.
+- A version note says `Since X`, with X the release that first has the thing. For something no release has yet, write `Since next`
+  (in the docs, in `sdk/inc/main.h`, in `tools/vh-api.d.lua`; then run `python tools/luanatives.py` for the copies of the stubs).
+  When you cut release V, run `python tools/doccheck.py since-next V` and commit the result before `tools/release.ps1 V -Publish`,
+  so the tag carries the real numbers. The script runs `python tools/doccheck.py release V` and stops while a `Since next` is
+  left. CI runs a dry run of the same rewrite on a temp copy, so a mistake shows up before a release does.
+
+## ViceHook's self-test
+
+`build\Release\ViceHookTest.asi` tests ViceHook's exports in the game without ViceMenu. It is never in the release
+zip. Put it next to `ViceHook.dll` with a file named `ViceHookTest.selftest`, and leave ViceMenu out. Once you're in the
+world it logs PASS/FAIL lines to `ViceHook.log`, the same way as ViceMenu's self-test, and ends with
+`selftest: done: N PASS (M accepted), F FAIL; ...`.
+
+With an empty file it checks that natives answer, spawns a prop, a person and a car by their keys, measures and draws
+text on the overlay, watches a native, hooks a game function by pattern and takes the hook off, and reads, stops and
+starts the story flow (last). With `vh-slow.asi` and `vh-fault.asi` next to it, it also checks that a slow plugin is
+timed and that a plugin that faults three times is switched off.
+
+A word in the file runs only part of it:
+
+- `phone`: a tile of `phoneAppAdd` on the phone, which it opens itself
+- `marker`: the map markers of `mapMarkerAdd`, which stay for 20 s so you can look at them
+- `draw`: the drawing calls added in 0.11.0, each drawn for 2 s
+- `hud`: the game's objective line, hints, subtitles, notices and prompts from plugins
+- `helpers`: money, giving an item, time-cycle modifiers, outfits and `worldGetAll`
+- `frame`: drawing in the game's own frame (`ViceHook.ini` `[overlay]` `in_frame` on or off)
+- `lock`: a native that faults while it holds the natives' lock
+- `drill`: a build ViceHook doesn't know (see [NEW-BUILD.md](NEW-BUILD.md))
+- `pausemap`: the run script's way into the map's index (`selftest: pausemappic`, see [CONSOLE.md](CONSOLE.md))
+
+A part that reloads the plugins itself (`textlabel`) calls `carryOverReload()` just before, so its PASS and FAIL
+counts so far go to the new copy of the plugin and the done line counts the whole part.
+- `others KEY`: another project's plugin on the VISE or ScriptHook VI host, opened with KEY
+- `pipe`: `GET_ENTITY_COORDS` sent through the control pipe with the console closed (needs the run script)
+- `crash`: `vh-crash.asi` crashes the game, for its crash report
+- `hold`: no checks, only in the world, for the console and the pipe
+
+It waits 15 s after reaching the world before it checks anything. Loaded into a world that is already running, by a
+reload in a live game (`tools/live.py`), it waits 1 s, except `hud` and `phone`, which keep 15 s. `settle N` in the
+file sets the wait to N seconds. The line `selftest: player ped found, checking in N s (...)` says which. Checks that
+look for a line in `ViceHook.log` read only what was logged since the plugins were last loaded, so a line from an
+earlier run in the same game can't pass them. `phone` measures frame rates over 5 s each in a live game, not 20 s.
 
 ## ViceMenu's self-test
 
@@ -108,7 +166,6 @@ First it drives the Garage Lua mod's own menu items. Then, in order, it:
 - writes and reads `ViceMenu.ini`, and searches
 - saves the vehicle to the garage and spawns it again
 - gives a weapon and then every pistol
-- asks the story flow for its status
 - saves a position and goes back to it, and teleports to a landmark
 - moves and turns a prop, saves it as a set, deletes it and loads the set back
 - adds a performance part
@@ -117,11 +174,16 @@ First it drives the Garage Lua mod's own menu items. Then, in order, it:
 - reads ViceMenu.ini again after something else changed it (the garage is kept)
 - changes the player's model and back
 - opens the menu for a minute while it changes the paint and rims every 8 s
+- draws three of the game's own previews (a vehicle, a weapon icon and a rim) for 2 s each
 
 A word in the file runs only part of it:
 
 - `garage`: only the Garage mod's menu items
 - `model`: only Change model, and what dying as the other model does
-- `phone`: only a tile of `phoneAppAdd` on the phone, which it opens itself
-- `marker`: only the map markers of `mapMarkerAdd`, which stay for 20 s so you can look at them
-- `draw`: only the drawing calls added in 0.11.0, each drawn for 2 s
+- `weather`: every weather type, time-cycle presets, thermal and night vision, with pictures; `weather1` is the
+  first half (the sky pictures and every weather type), `weather2` the second (presets, thermal, night vision)
+- `gamepic`: only the game's own previews: a vehicle, a weapon icon and a rim, each from the game's UI texture
+  store and drawn for 2 s, and a key the store doesn't have
+
+It waits 15 s after reaching the world. After a reload in a live game it waits 1 s, except `garage`, `guard` and
+`edge`, which keep 15 s; `settle N` in the file sets it, and the "checking in N s" line says which.

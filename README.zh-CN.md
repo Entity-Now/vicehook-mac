@@ -1,6 +1,6 @@
 # ViceHook：GTA VI 脚本钩子、.asi 加载器和修改器（中文说明）
 
-![ViceHook：GTA VI 故事模式的脚本钩子和 .asi 加载器，附带完整的作弊菜单](assets/social-preview.png)
+![ViceHook：GTA VI 故事模式的脚本钩子和模组菜单](assets/social-preview.png)
 
 [![Release](https://img.shields.io/github/v/release/0x000NULL/vicehook?color=ff3e9a)](https://github.com/0x000NULL/vicehook/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/0x000NULL/vicehook/total?color=2ee6d6)](https://github.com/0x000NULL/vicehook/releases)
@@ -27,7 +27,10 @@ GTA VI 的 Script Hook V：插件、Lua 模组和完整的模组菜单 ViceMenu�
   Xbox 手柄，提供英文和简体中文。
 - **Lua 模组：**把一个文件夹放进 `scripts\`，ViceMenu 就会在沙盒中运行它，并在菜单里显示它自己的页面，
   还能在屏幕上画方框、线条、图形、文字和自己文件夹里的图片，读取按键、手柄和鼠标，使用定时器，并通过事件响应游戏（玩家死亡、上车、通缉等级、任务开始）和与其他模组及插件通信（0.12.0）
-  （[docs/lua-api.md](docs/lua-api.md)，英文）。发布页上的 Garage 就是一个例子。
+  （[docs/lua-api.md](docs/lua-api.md)，英文）。发布页上的 Garage 就是一个例子。0.16.0 起还能播放游戏的动画片段，并用自己的字体和像素图片绘制。没有 ViceMenu 时由
+  `ViceLua.asi` 运行这些模组，所以配合 Kerosene 或不装菜单也能用；模组的页面只在 ViceMenu 里显示。
+- **VISE 的 Luau 脚本：**0.17.0 起 `ViceLuau.asi` 可原样运行为 VISE 写的 `.luau` 脚本，同样放进 `scripts\`
+  （[docs/luau.md](docs/luau.md)，英文）。
 - **插件：**用 C++ 编写的 `.asi` 文件，思路与 Script Hook V 相同：注册脚本，用 `WAIT` 循环，调用游戏的原生函数；0.12.0 起还有与 Lua 模组共用的事件总线（`eventSubscribe`、`eventEmit`）。
   可从 [插件模板](https://github.com/0x000NULL/vicehook-plugin-template) 或 [Lua 模板](https://github.com/0x000NULL/vicehook-lua-template) 开始。
 - **面向研究者：**游戏内的原生函数控制台、追踪游戏自身原生函数调用的追踪器，以及热重载。
@@ -47,6 +50,7 @@ GTA VI 的 Script Hook V：插件、Lua 模组和完整的模组菜单 ViceMenu�
 |---|---|
 | 项目页面、更新日志、带校验和的镜像 | [projects.ethanaldrich.net/vicehook](https://projects.ethanaldrich.net/vicehook/) |
 | 全部 6,829 个原生函数，可按名称或哈希搜索 | [natives.html](https://projects.ethanaldrich.net/vicehook/natives.html)（英文） |
+| 每个插件导出函数和 Lua 函数各一页，另有 Lua 示例集 | [API 参考](https://projects.ethanaldrich.net/vicehook/api.html)（英文） |
 | GTA VI 脚本虚拟机的工作原理 | [NATIVES.txt](https://projects.ethanaldrich.net/vicehook/NATIVES.txt.html)（英文） |
 | 带 `vicehook` 主题的模组和工具 | [github.com/topics/vicehook](https://github.com/topics/vicehook)（本项目不做检查；其中有些自带 `ViceHook.dll`） |
 | 基于 ViceHook SDK 制作 | [Kerosene](https://github.com/ACDevkit/Kerosene)（[kerosene.gg](https://kerosene.gg)），故事模式的模组菜单和修改器 |
@@ -204,12 +208,12 @@ Garage 的 F11；两个模板的 F12；ViceHook 的 Insert 重载插件，它的
 
 - **玩家**：无敌、回血（生命值和全部六项状态）、永不通缉、清除或设置通缉等级、警察无视你、所有人无视你、
   不倒地（no ragdoll）、隐身、无限体力、可选速度的快跑、冻结、超级跳、水上行走（步行时：九块隐形方块随你停在平静水面）、向上弹射、把另一位主角带到你身边、
-  显示现金、增加现金（游戏自带的 `playercash` 作弊：+$250,000，但随身现金上限为 $20,000）。自 0.14.0 起还有：切换到另一位主角、生命恢复速度（正常、关闭、x2、x5、x10）、补满专注和无限专注、补满体力、显示钱包和藏匿现金、显示银行（支票和储蓄）、显示杰森和露西娅的关系（1 到 4）、显示热度（游戏的通缉分数）。**动作**（玩家页）有游戏自带的 1,212 个场景动作，分 20 类。护甲、训练等级和犯罪档案在 1.0.2.1 上读不到，第一人称只能读取不能设置，[docs/VICEMENU.md](docs/VICEMENU.md) 写了原因。**更换模型**（自 0.9.0
+  显示现金、增加现金（游戏自带的 `playercash` 作弊：+$250,000，但随身现金上限为 $20,000）。自 0.14.0 起还有：切换到另一位主角、生命恢复速度（正常、关闭、x2、x5、x10）、补满专注和无限专注、补满体力、显示钱包和藏匿现金、显示银行（支票和储蓄）、显示杰森和露西娅的关系（1 到 4）、显示热度（游戏的通缉分数）。**动作**（玩家页）有游戏自带的 1,212 个场景动作，分 20 类，还有 37,525 个动画片段（舞蹈、手势、表情等），一个一个播放。护甲、训练等级和犯罪档案在 1.0.2.1 上读不到，第一人称只能读取不能设置，[docs/VICEMENU.md](docs/VICEMENU.md) 写了原因。**更换模型**（自 0.9.0
   起）列出与 生成 → 人物 相同的分组；选择一个模型后你就成为这个模型，**变回我自己的角色**（可以设置快捷键）变回来。
   只能在步行时使用（“请先下车”）。你自己的角色会停放在你更换模型的地方（隐藏、无碰撞、冻结、不受伤害）；再次更换时，
   上一个模型的行人会被删除。页面第一行提醒：“请先存档：任务需要你自己的角色”。原理：`SET_PLAYER_MODEL` 在 1.0.2.1
   版中什么都不做（它只把请求放进一个没有代码读取的环形队列，也没有游戏脚本调用它），所以 ViceMenu 像游戏自己切换
-  主角那样做：生成该模型的行人，再用 `CHANGE_PLAYER_PED`（`_0x0AB768C90340657C`，游戏以
+  主角那样做：生成该模型的行人，再用 `VI_CHANGE_PLAYER_PED`（`_0x0AB768C90340657C`，ViceHook 给它起的名字；游戏以
   `(GET_PLAYER_INDEX(), ped, FALSE, TRUE, FALSE)` 调用它）把玩家切换进去。2026-12-12 在 VIctory 和 larp 下于游戏中运行过（两位主角都试过）：换过去再换回来都正常。
   以该模型死亡时会显示“Wasted”，并以同一模型复活，之后仍可变回自己的角色。会切换主角的任务照常把你从模型中换出。
   以模型身份做的存档读档时可能变成另一位主角，所以自 0.9.1 起，你是模型时游戏的自动存档会等待：ViceMenu 先把你变回
@@ -223,7 +227,7 @@ Garage 的 F11；两个模板的 F12；ViceHook 的 Insert 重载插件，它的
   霓虹灯颜色；以及 475 种轮毂样式，按首字母分页，名称与游戏改装店中一致，例如 Davis Straight Wire Rims（自
   0.6.1 起）；车轮选项仍显示编号，因为它们是车轮位置的组合）、修理和清洗、无敌、自动修理、引擎功率（最高
   x50）、加速、急停、跳跃、翻正、修复轮胎、打开 / 关闭所有车门、上锁 / 解锁、车灯、启动引擎、安全带、隐形
-  载具、爆炸。**性能部件**（自 0.8.0 起）：引擎（44 个部件）、变速箱（3）、刹车（8）和悬挂（60），即游戏部件目录中
+  载具、爆炸、警笛（关闭、仅灯光、灯光和声音，自 0.14.0 起）。**性能部件**（自 0.8.0 起）：引擎（44 个部件）、变速箱（3）、刹车（8）和悬挂（60），即游戏部件目录中
   对应的槽，安装方式与外观相同。它们只显示编号：没有已知的部件名称，每个部件的作用也尚未在游戏中试过
   （[docs/research/performance-parts.md](docs/research/performance-parts.md)，英文）。
 - **生成**：每种基础载具（325 种，按类别）、物体（26,566 种，按分类和资源包，含植被）和行人（2,715 种，24 个分类：路人、
@@ -236,7 +240,7 @@ Garage 的 F11；两个模板的 F12；ViceHook 的 Insert 重载插件，它的
   建议使用 400 × 225 的图片。WebP 需要兼容的 Windows 图像解码器。没有 WebP 文件时也可以使用 PNG。
   缺少图片时菜单保持原样。车库只显示基础车型。图片单独提供，更改图片后请重启游戏：afkarxyz 的
   [VicePreviews.zip](https://github.com/afkarxyz/vicehook/releases/tag/VicePreviews)（121 MB，由其本人制作，不属于
-  ViceHook）包含 13,948 张图片（所有载具、道具和武器），解压到 mods 文件夹即可。
+  ViceHook）包含 13,948 张图片（所有载具、道具和武器），解压到 mods 文件夹即可。自 0.14.0 起也可以用自己的游戏文件生成这些图片，无需下载：安装 Blender 和 vicerpf 后运行 `tools/previews.py`，它会用游戏自带的模型和贴图画出每个道具和每辆没有游戏图片的载具（约每个模型一秒）。
 - **道具编辑器**（生成 → 道具编辑器，自 0.8.0 起）：列出通过 ViceMenu 生成的每个道具（来自道具列表或载入的道具组）。
   选择一个后，用左 / 右键把它向东 / 西、北 / 南或上 / 下移动（步长 0.05、0.25、1 或 5 米），以及转向、前后倾斜或
   左右侧倾（步长 1、5、15 或 45 度）；移动过的道具会固定在原处。可以放平、删除它，或删除全部。**将这些道具保存为一组**
@@ -253,7 +257,7 @@ Garage 的 F11；两个模板的 F12；ViceHook 的 Insert 重载插件，它的
   Space/Ctrl 上下，Shift 加速）。**保存的位置**（自 0.8.0 起）：数量不限，每个都有你输入的名称（字母、数字、空格、
   `-` 和 `_`；按住 Shift 输入大写），或立即保存为“Position N”；可以前往或删除。快捷键也可以前往某个位置
   （“Go to <名称>”）。**地标**：149 个有名称的地点，即游戏脚本数据中故事任务的起点（1.0.2.1 版，`tools/landmarks.py`），
-  传送方式与标记点相同。**地点**（自 0.14.0 起）：地图自带的 1,144 个区域（`tools/placelist.py`），其中 96 个使用游戏文本中的名称，
+  传送方式与标记点相同。**地点**（自 0.14.0 起）：地图自带的 1,086 个有地面的区域（`tools/placelist.py`），其中 94 个使用游戏文本中的名称，
   其余以所在区域命名；2,190 个活动地点，共 15 类（特技跳跃、商店、加油站、拍照地点等）；还有约 2,590 个游戏室内场所、最近的地点、返回上一个位置、输入坐标前往。
 - **时间**：小时 ±1、预设、冻结时钟、跟随电脑时钟、游戏速度（慢动作）。
 - **天气**：十一种天气、保持天气、恢复正常、雨、风速；自 0.14.0 起还有游戏可设置的全部 167 种天气、4,591 个时间循环预设、
@@ -401,14 +405,20 @@ GTA VI 通过返回任务对象的异步原生函数创建实体。这是如何�
   - 每帧运行代码；
   - 在自己的文件夹中保存文件；
   - 生成和查找模型，以及更换玩家的模型（自 0.9.1 起）；
-  - 读取和安装载具部件。
+  - 读取和安装载具部件；
+  - 播放自己文件夹里的声音文件，也可以放在世界中的某个位置，离得越远越小声（自 0.14.0 起）。
 - **沙盒：**模组不能访问自己文件夹以外的文件，没有 `os.execute`，也没有 `require`。
 - **出错时：**出错的模组只关闭它自己，`ViceHook.log` 会记下文件名和行号。
 - **完整 API：**[docs/lua-api.md](docs/lua-api.md)（英文；在发布 zip 中位于根目录：`lua-api.md`）。
+- **命令行：**发布 zip 里的 `vh.bat` 可以新建、测试、打包和部署模组（[docs/vh.md](docs/vh.md)，英文）。
+- **VS Code：**每个发布页都有 `vicehook-<版本>.vsix` 扩展（[vscode/README.md](vscode/README.md)，英文），可补全原生函数名、在代码旁显示游戏日志，并在游戏里运行 Lua。
 
 安装模组：运行 `install.bat -Mod <模组.zip>`，或者直接把 zip 解压到 mods 文件夹（zip 里已经带有 `scripts\<模组>\` 文件夹）。
+`install.bat -ListMods` 显示[模组列表](https://projects.ethanaldrich.net/vicehook/mods/)，`install.bat -FromList <id>`
+从作者自己的发布下载并安装其中一个模组，先核对 SHA-256。
 同时带有插件或修改过的游戏数据的模组可以打成一个包（zip），`install.bat -Mod` 同样可以安装，`install.bat -RemoveMod <id>`
-可以移除。制作方法见 [docs/PACKAGE.md](docs/PACKAGE.md)（英文）。
+可以移除。修改过的游戏数据也可以是散装文件，由 vicerpf 的模组加载器代替游戏自带的文件读取，无需重建归档。
+制作方法见 [docs/PACKAGE.md](docs/PACKAGE.md)（英文）。
 
 编写模组请从 [template-lua/](template-lua/)（GitHub 模板仓库 [vicehook-lua-template](https://github.com/0x000NULL/vicehook-lua-template)）开始，它自带针对模拟游戏的离线测试。
 
@@ -423,7 +433,7 @@ GTA VI 通过返回任务对象的异步原生函数创建实体。这是如何�
 ## 原生函数控制台
 
 在游戏中按 **`**（1 左边的键，除非 [`ViceHook.ini`](#vicehookini) 改了它）。输入原生函数的名称和参数；结果显示在下方，每次调用及其结果也会写入
-`ViceConsole.log`。这样就留下了一份记录，可以用来为仍未命名的 4,700 个原生函数命名。控制台打开时，按键不会
+`ViceConsole.log`。这样就留下了一份记录，可以用来为仍未命名的原生函数命名。控制台打开时，按键不会
 传给游戏或插件。
 
 ```
@@ -456,7 +466,7 @@ GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD here &0 &1
 
 ## ViceHook.ini
 
-`ViceHook.dll` 旁边的 `ViceHook.ini`（可选，自 0.9.1 起）可以更改 ViceHook 自己的两个按键，并打开它的耗时日志：
+`ViceHook.dll` 旁边的 `ViceHook.ini`（可选，自 0.9.1 起）可以更改 ViceHook 自己的两个按键，并设置一些选项，例如耗时日志、更新检查和覆盖层的绘制位置（完整列表见 [docs/INSTALL.md](docs/INSTALL.md#vicehookini)）：
 
 ```ini
 ; ViceHook.ini, beside ViceHook.dll
@@ -490,9 +500,12 @@ Kerosene 的 Settings > Hotkeys > Reload Plugins 就是这样做的，因为 Opt
   `pluginsReload()` 请求同样的重载（例如模组管理器开关了某个插件；任何线程都可调用，调用者自己也会被重载），并通过
   `getPluginCount()` 和 `getPluginInfo()` 列出上次加载的插件：每个 `.asi` 带 0，或阻止它加载的 Windows 错误码。
 - [导出列表](sdk/abi/exports.txt)：每个导出及其首次出现的版本。列出的导出永远不会被删除或更改，CI 会检查这一点。
-  `main.h` 也是纯 C 头文件，Rust、Zig 或 C# 绑定可以直接读取。`getHookFeature(name)` 说明某个导出在当前游戏中能否工作，
+  `main.h` 也是纯 C 头文件：[docs/rust.md](docs/rust.md) 有 Rust crate 和模板，以及 C 和 Zig 示例。`getHookFeature(name)` 说明某个导出在当前游戏中能否工作，
   而不只是它是否存在。
   一致性插件（[sdk/conformance/README.md](sdk/conformance/README.md)）在游戏中按这个列表检查任何 ViceHook.dll。
+- 从 VISE、ScriptHook VI 或 Menyoo DX12 迁移：[docs/porting/](docs/porting/) 每种各有一篇指南，附带一个由 CI 构建的完整移植示例：
+  [从 VISE](docs/porting/from-vise.zh-CN.md)（C 和 Luau）、[从 ScriptHook VI](docs/porting/from-scripthook-vi.zh-CN.md)、
+  [从 Menyoo 插件](docs/porting/from-menyoo.zh-CN.md)。
 - [Writing plugins](docs/PLUGINS.md)：大多数模组用 Lua 模组就够了，而且不需要编译器（见上文“Lua 模组”）。
   C++ 插件用于 Lua 做不到的事（覆盖层、直接访问引擎、你自己的线程）。SDK 是 `sdk/inc` 加上 `ViceHook.lib`（都在发布
   zip 的 `SDK/` 下）。要开始写插件，复制 [template/](template/)（GitHub 模板仓库
@@ -518,10 +531,9 @@ Kerosene 的 Settings > Hotkeys > Reload Plugins 就是这样做的，因为 Opt
   把游戏恢复原样；其中不能等待，生成和 `giveWeapon` 会被拒绝）、`getFlowState`、`setFlowRunning`、`getFlowActiveNodes`
   （以数值读取和停止 / 启动剧情流程）以及 `nativeWatch`（游戏脚本每次调用某个原生函数后调用插件的回调；回调可能同时在
   多个游戏线程上运行，与插件自己的脚本并行，必须立即返回，不能调用原生函数），还有 `phoneAppAdd`、`phoneAppRemove`、
-  `phoneAppShown`（在游戏内手机主屏幕上、游戏自带应用之后添加插件自己的图标，最多六个；游戏会让它获得焦点并在
-  `ITEM_FOCUSED` 中报告其 id，但不会显示名称，选中后也不会打开任何东西：名称和图标背后的界面需要一个 UI 模组，
-  由 vicerpf 的模组加载器加载布局文件；[examples/phone-app/](examples/phone-app/) 是完整的例子：插件加图标，
-  脚本用你自己的游戏文件生成 UI 模组）。自 0.11.0 起新增的绘制函数：
+  `phoneAppShown`（在游戏内手机主屏幕上、游戏自带应用之后添加插件自己的图标，最多 14 个，0.28.1 之前为六个；游戏会让它获得焦点并在
+  `ITEM_FOCUSED` 中报告其 id，但游戏只为自带应用显示名称和打开界面，所以名称和界面要由插件自己用 `phoneScreenShow` 画出来；
+  [examples/phone-app/](examples/phone-app/) 就是这样的例子：一个插件，不需要 UI 模组，也不需要游戏文件）。自 0.11.0 起新增的绘制函数：
   `drawTextFont`（用另一种字体画 `drawText`：0 Segoe UI SemiBold、1 Impact、2-4 Bahnschrift、5 Georgia）、
   `drawPoly`（3 到 64 个点的填充多边形，奇偶规则）、`drawLine`（平头直线，宽度为窗口高度的比例，0 为细线）、`beginMask`、
   `endMask`（其间画的内容只在拉伸到整个窗口的不透明度网格允许处显示，最大 512 x 512，可嵌套）、`drawImageAdd`（把图片的光

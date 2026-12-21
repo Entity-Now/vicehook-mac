@@ -7,9 +7,9 @@
 3. Unzip the release and double-click `install.bat`. It has been in the release since 0.7.0.
 4. Start the game like normal and press F4.
 
-The installer finds the mods folder for each layer on the PC. It copies `ViceHook.dll` and `ViceMenu.asi` there,
-over any older ViceHook. It keeps `ViceMenu.ini`, which holds your settings, and every other mod. It skips layers
-that aren't installed. It lists the folders it changed.
+The installer finds the mods folder for each layer on the PC. It copies `ViceHook.dll`, `ViceLua.asi` (Lua mods
+without ViceMenu) and a menu there, over any older ViceHook. It keeps `ViceMenu.ini`, which holds your settings, and
+every other mod. It skips layers that aren't installed. It lists the folders it changed.
 
 Where it looks:
 
@@ -28,14 +28,33 @@ installer only updates the ones that already have ViceHook in them. A `ViceMenu.
 folder that loads earlier would run instead, and you'd be without your settings and mods. If none of the folders
 have it yet, a new install goes to the first folder larp loads. For VODKA it goes next to `vodka.exe`.
 
+### The menu
+
+Since 0.15.0 the installer asks which menu you want: `Menu: Kerosene (default) / ViceMenu / none`. Enter picks
+Kerosene. `-NoPrompt` picks it too, without asking. `install.bat -Menu Kerosene`, `-Menu ViceMenu` or `-Menu None`
+picks for every folder.
+
+- Kerosene is [ACDevkit's menu](https://github.com/ACDevkit/Kerosene). The installer takes its latest full release
+  from GitHub and checks the zip against the release's `SHA256SUMS` file. Only `Kerosene.asi` and the `Kerosene`
+  folder go into the mods folder. Kerosene's own `ViceHook.dll` and `xinput1_4.dll` never do.
+- If Kerosene can't be downloaded or the check fails, the installer says so and installs ViceMenu instead.
+- Lua mods run with Kerosene too, through `ViceLua.asi`, but their pages only show in ViceMenu.
+- A folder that already has `ViceMenu.asi` keeps ViceMenu on a plain update, so you don't lose your Lua mods.
+  A folder with `Kerosene.asi` gets the latest Kerosene.
+- `-Menu Kerosene` in a folder with ViceMenu turns ViceMenu off. It becomes `ViceMenu.asi.off`. `ViceMenu.ini` and
+  your Lua mods stay. `-Menu ViceMenu` turns it back on.
+- `-Uninstall` removes the Kerosene files the installer put there. Files Kerosene saved there stay.
+
 ### Options
 
 Run these from a command prompt:
 
 - `install.bat -DryRun` says what it would do and changes nothing
 - `install.bat -ModsFolder D:\x\mods` adds a folder
-- `install.bat -Mod my-mod.zip` installs a Lua mod or a mod package, and `install.bat -RemoveMod <id>` removes a
-  package ([PACKAGE.md](PACKAGE.md))
+- `install.bat -Mod my-mod.zip` installs a Lua mod or a mod package (`-Mod a.zip,b.zip` installs two), and
+  `install.bat -RemoveMod <id>` removes a package ([PACKAGE.md](PACKAGE.md))
+- `install.bat -ListMods` shows the mod list, and `install.bat -FromList <id>` installs a mod from it: the author's own
+  release, checked against the size and SHA-256 the list approved ([PACKAGE.md](PACKAGE.md#from-the-mod-list))
 - `-SearchRoot D:\Games` looks there instead
 - `-Depth 7` looks deeper
 - `install.bat -Replace` installs over the cases below that it normally leaves alone, and over a newer ViceHook
@@ -67,12 +86,16 @@ each official release by its SHA-256.
 - A folder is left alone when its `ViceHook.dll` isn't ViceHook at all. That's another mod with the same file name.
 - A folder is also left alone when Leonida Undead's `ZombieMode.asi` is next to another project's `ViceHook.dll`.
   ZombieMode needs that one, and ViceMenu can't run on it.
+- A folder is left alone when its `ViceHook.dll` is VISE's own. VISE runs its plugins on it. When VISE is installed
+  next to a layer's program, the installer says so and leaves its files alone. Only one ViceHook runs in a layer, so
+  if VISE's plugins or ViceHook's stop loading, keep one of the two.
 - A file that's turned off in VODKA's launcher stays off. While `ViceHook.dll` is off there, `ViceMenu.asi` doesn't
   get updated either.
 
 ## By hand
 
-Copy `ViceHook.dll` and `ViceMenu.asi` into the layer's mods folder. Copy any other `.asi` plugins there too. For
+Copy `ViceHook.dll`, `ViceMenu.asi` and `ViceLua.asi` into the layer's mods folder. Copy any other `.asi` plugins
+there too. For
 VIctory that's `%LOCALAPPDATA%\victory\mods`. Make the `mods` folder if it isn't there. VIctory loads every DLL in
 that folder when it starts. Then ViceHook loads the `.asi` files next to it.
 
@@ -138,6 +161,35 @@ darner's and larp's mods folders under `AppData/Local`, and the mods folder besi
 to `ViceHook-backup` first, and a file turned off (`.off` or `.disabled`) stays off. It only copies the two files:
 mod packages and the other options need install.bat.
 
+## Mac (WinMac, preview)
+
+Untested on a Mac: we don't have one. This section is what should work, from WinMac's own docs. If you try it,
+please open a **Compatibility report** issue with your `ViceHook.log`.
+
+[WinMac](https://github.com/sahib453/WinMac) runs the game on Apple Silicon Macs under CrossOver Wine and Rosetta 2.
+It loads mods from the `mods` folder beside its `winmac.exe` when `WINMAC_MODS=1` is set, and it already knows
+ViceHook.
+
+1. Set up WinMac as its README says and start the game once.
+2. Unzip the ViceHook release and open Terminal in that folder.
+3. Run `sh install.sh --dry-run` to see which folders it found, then `sh install.sh`. It looks for WinMac's folder in
+   your home folder, `Downloads`, `Desktop` and `Applications`. If yours is somewhere else, add
+   `--winmac <WinMac's folder>`. It copies the files into `mods` beside each `winmac.exe` under WinMac's `target`
+   folder.
+4. Start the game with `WINMAC_MODS=1` set, for example
+   `WINMAC_MODS=1 ./tools/macos/play-main-mac.sh <the game's exe>` from WinMac's folder. We haven't checked how to
+   set it when you start from WinMac.app.
+5. `ViceHook.log` is in that `mods` folder. Its `WinMac` line says which GPU mode WinMac is in and how the overlay is
+   drawn.
+
+WinMac has two GPU modes, and the overlay depends on the mode:
+
+- `WINMAC_GPU=metal`, WinMac's default: the game draws with Metal, so there's no D3D12 for the overlay. ViceHook
+  draws through WinMac's overlay calls (`winmac_overlay_*`) when WinMac has them. The WinMac-flash fork has them;
+  WinMac itself doesn't yet. Without them there's no overlay, but everything else works, and the log says so.
+- `WINMAC_GPU=d3d12` (Apple's D3DMetal): the game draws through D3D12 as on Windows. The overlay uses its own
+  window, or the game's frame with `[overlay] in_frame=1` in ViceHook.ini.
+
 ## Other layers
 
 ViceHook works with every Xbox compatibility layer. That's VIctory and its forks, darner, and larp and its forks.
@@ -180,7 +232,7 @@ works. darner uses F1 for its own settings menu.
 ## ViceHook.ini
 
 `ViceHook.ini` next to `ViceHook.dll` is optional. It was added in 0.9.1. It moves ViceHook's own two keys and
-turns on its timings:
+sets a few options, like the timing log, the update check and the overlay:
 
 ```ini
 ; ViceHook.ini, beside ViceHook.dll
@@ -189,6 +241,10 @@ console_key=`
 reload_key=Insert
 [debug]
 perf_log=1
+[overlay]
+in_frame=1
+[updates]
+check=1
 ```
 
 `console_key` opens the native console. `reload_key` reloads the plugins. The keys above are the defaults. They
@@ -205,10 +261,71 @@ A comment is a whole line that starts with `;`. Save the file as plain text. Win
 writes a UTF-8 BOM. Windows reads that BOM as part of the first line. That hides the section on that line unless a
 comment line comes first, like in the example. `ViceHook.log` warns about a BOM.
 
+`check=1` turns the update check on and `check=0` turns it off; with no line, a menu asks you. See Update check in
+docs/PLUGINS.md for what it sends (one request to GitHub's releases API, nothing else).
+
 `perf_log=1` writes the game thread's timings to `ViceHook.log` every 10 s. It covers keys and pads, plugins, and
 the end of the frame.
+
+`in_frame=1` draws the overlay (ViceMenu and every plugin's drawing) into the game's own picture, before it goes to
+the screen, instead of in a window of its own over the game. So a game capture in OBS or a recording app shows the
+menu. It is off by default. It needs the game's frames to go through `dxgi.dll`'s swap chain: when none is seen for
+2 s, the overlay goes back to its window. HDR pictures (a 16-bit back buffer) show it too dark.
+
+`[ui] hide_cursor=1` hides the mouse cursor over the game once the mouse has been still over it for 3 s, so it doesn't sit in the middle of the picture while you play on a pad. It comes back as soon as you move the
+mouse. It stays shown while a plugin uses the mouse pointer (ViceMenu's). It is off by default. The console's `cursor`
+line says what it is doing.
+
+`[ui] skip_intro=1` gets the game past its start-up screen by itself. The screen that waits for a press is the dark
+one with "ACCOUNT PICKER" and "PLAYER" at the bottom; after it, the loading pictures run into the game on their own.
+ViceHook presses A on the first pad every 2 s from when it starts until the game's scripts run, then stops for good.
+The presses go into the game's own pad reads, so it works with the window in the background. It never presses Y,
+which opens the account picker. It is off by default. `ViceHook.log` says how many presses it took.
+
+`[natives] file_bytes=0` turns off one step of how ViceHook finds the game's natives. When another program has
+written a jump over a native's first bytes, ViceHook matches that native on the game file's own bytes instead
+(added in 0.25.0). It is on by default. Turn it off only if ViceHook crashes at startup and `ViceHook.log` stops
+before "natives bound". Natives that another program patched are then not found.
+
+`[textures] storage_hook=0` leaves the game's storage alone. ViceHook hooks the storage's file opens at startup
+(added in 0.25.0), and its reads once a plugin swaps a texture. With this line neither happens, and texture swaps
+(`textureReplace`, `textureSwapAdd`) do nothing and say so in `ViceHook.log`. It is on by default.
+
+`[phone] read=0` keeps ViceHook from reading the phone's home screen. It only starts reading when a plugin asks
+(`phoneHomeApps`, `phoneHomeStatus`, `phoneFocusedApp`; added in 0.26.0), and `ViceHook.log` then says "phone:
+reading the home screen". With this line those give nothing back. Plugins' own phone apps (`phoneAppAdd`) still work.
 
 ViceHook reads the file at startup. A plugin can move a key while the game is running with `setHookKey`. The new key
 gets written into the file. The 0 key is written as `0x30`. Kerosene's Settings > Hotkeys > Reload Plugins does
 this, because OptiScaler's overlay is on Insert too. Kerosene's own ViceHook build reads the same file, so keys you
 set there carry over.
+
+### A pad combo as a key
+
+Some VISE plugins read the keyboard themselves, like Modmee's F5 editor. A pad player can't press that key. The
+`[padkeys]` section makes a pad combo read as a key to those plugins. Since next.
+
+```ini
+[padkeys]
+F5=LB+RB+Y
+```
+
+The buttons are A, B, X, Y, START, BACK, LB, RB, UP, DOWN, LEFT, RIGHT, LT and RT, joined with `+`. The key reads as
+down for a VISE plugin's code while the whole combo is held. The game and every other plugin don't see it. There
+are 8 lines at most, and none by default. The combo still does what its buttons do in the game, so pick one the game
+ignores. The `key` line on the pipe and in the console now reaches those plugins the same way. A bad line is ignored
+and `ViceHook.log` says why.
+
+### Keys for testing only
+
+These lines in `ViceHook.ini` are for ViceHook's own tests. Do not use them for normal play. The three drills write a
+`TEST DRILL ON` warning to `ViceHook.log`. The two probes write what they see.
+
+| Line | What it does | Since |
+|---|---|---|
+| `[debug]` `detour_drill=1` | Puts a jump over the first bytes of four of the game's natives (`GET_GAME_TIMER`, `GET_FRAME_COUNT`, `GET_FRAME_TIME`, `GET_ID_OF_THIS_THREAD`), as another mod can. It checks that ViceHook still finds and runs them. It stays on for the whole run. | 0.25.0 |
+| `[debug]` `tick_drill=1` | Leaves the `PLAYER_PED_ID` tick off, so only the fallback tick starts the plugins. It checks that fallback. | after 0.28.1 |
+| `[debug]` `pool_bulk_fail=1` | Makes `worldGetAll`'s one read of an entity pool fail on purpose, so the slower slot by slot read runs. | 0.26.0 |
+| `[debug]` `pause_probe=1` | Hooks the pause menu's list from the start and logs what the parser and the list hold. It helps when a plugin's pause row does not show. | 0.28.1 |
+| `[debug]` `pad_probe=1` | Logs, at most every 250 ms and 60 times, when the pad the game reads shows A down and no ViceHook press holds it. It looks for stray accepts in the pause menu. | 0.28.1 |
+| `[updates]` `fixtures=0` | With a `ViceHookTest` plugin loaded, the update check answers from files. `0` makes that one run ask GitHub for real. The default is `1`. It does nothing without that plugin. | 0.21.0 |

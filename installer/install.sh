@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs or updates ViceHook on Linux, in the Wine and Proton prefixes the layers run in: VIctory (and its forks),
-# darner, larp and VODKA. Run it from the unzipped release:
+# darner, larp and VODKA; and on a Mac, beside WinMac's winmac.exe. Run it from the unzipped release:
 #   sh install.sh             install into every mods folder it finds
 #   sh install.sh --dry-run   only say what it would do
 #
-# It copies bin/ViceHook.dll and bin/ViceMenu.asi into each mods folder. Nothing else there is touched: ViceMenu.ini
+# It copies bin/ViceHook.dll, bin/ViceMenu.asi, bin/ViceLua.asi and bin/ViceLuau.asi into each mods folder. Nothing else there is touched: ViceMenu.ini
 # (your settings), scripts/ and other mods stay. A file there that isn't one of these two releases' is copied to
 # ViceHook-backup beside the mods folder first.
 #
@@ -19,8 +19,10 @@
 #   Heroic          ~/Games/Heroic/Prefixes/*/*, and the Flatpak's
 #   Bottles         ~/.local/share/bottles/bottles/*, and the Flatpak's
 #   umu             ~/Games/umu/*, ~/.local/share/umu/*
-# Options: --dry-run; --prefix <dir> to add a prefix; --mods-folder <dir> to add a mods folder; --home <dir> in place
-# of $HOME (for tests).
+# and on a Mac, WinMac's folder ($WINMAC_DIR, ~/WinMac*, ~/Downloads/WinMac*, ~/Desktop/WinMac*, ~/Applications/WinMac*):
+# mods beside each winmac.exe under its target folder, which WinMac loads with WINMAC_MODS=1.
+# Options: --dry-run; --prefix <dir> to add a prefix; --mods-folder <dir> to add a mods folder; --winmac <dir> to add
+# a WinMac folder; --home <dir> in place of $HOME (for tests).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,6 +31,7 @@ dry=0
 home=${HOME:-}
 extra_prefixes=""
 extra_mods=""
+extra_winmac=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) dry=1 ;;
@@ -36,13 +39,15 @@ while [ $# -gt 0 ]; do
 $1" ;;
         --mods-folder) shift; extra_mods="$extra_mods
 $1" ;;
+        --winmac) shift; extra_winmac="$extra_winmac
+$1" ;;
         --home) shift; home=$1 ;;
         --bin) shift; bin=$1 ;;
         *) echo "Unknown option $1 (see the top of install.sh)"; exit 1 ;;
     esac
     shift
 done
-for f in ViceHook.dll ViceMenu.asi; do
+for f in ViceHook.dll ViceMenu.asi ViceLua.asi ViceLuau.asi; do
     [ -f "$bin/$f" ] || { echo "No $f in $bin: run this from the unzipped ViceHook release."; exit 1; }
 done
 
@@ -82,26 +87,41 @@ mods_of() {
     done
 }
 
-sha() { sha256sum "$1" | cut -d' ' -f1; }
-new_hook=$(sha "$bin/ViceHook.dll")
-new_menu=$(sha "$bin/ViceMenu.asi")
+# macOS has shasum, not sha256sum
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+# WinMac (a layer for Macs) loads mods from the mods folder beside winmac.exe, which it builds under its own folder
+winmac_mods() {
+    {
+        [ -n "${WINMAC_DIR:-}" ] && echo "$WINMAC_DIR"
+        for d in "$home"/WinMac* "$home"/Downloads/WinMac* "$home"/Desktop/WinMac* "$home"/Applications/WinMac*; do echo "$d"; done
+        printf '%s\n' "$extra_winmac"
+    } | while IFS= read -r d; do [ -n "$d" ] && [ -d "$d/target" ] && echo "$d"; done | sort -u | while IFS= read -r d; do
+        find "$d/target" -maxdepth 4 -iname winmac.exe -type f 2>/dev/null | while IFS= read -r exe; do
+            printf 'WinMac\t%s\n' "$(dirname "$exe")/mods"
+        done
+    done
+}
 
 {
     prefixes | while IFS= read -r p; do mods_of "$p"; done
+    winmac_mods
     [ -n "${VICTORY_HOME:-}" ] && printf 'VIctory\t%s\n' "$VICTORY_HOME/mods"
     printf '%s\n' "$extra_mods" | while IFS= read -r m; do [ -n "$m" ] && printf 'added\t%s\n' "$m"; done
 } | sort -u -t "$(printf '\t')" -k2,2 > "${TMPDIR:-/tmp}/vicehook-targets.$$"
 
 found=0
 failed=0
+winmac=0
 while IFS="$(printf '\t')" read -r layer dir; do
     found=$((found + 1))
     echo ""
     echo "$layer: $dir"
+    [ "$layer" = WinMac ] && winmac=1
     [ $dry -eq 1 ] || mkdir -p "$dir"
-    for f in ViceHook.dll ViceMenu.asi; do
+    for f in ViceHook.dll ViceMenu.asi ViceLua.asi ViceLuau.asi; do
         to="$dir/$f"
-        want=$([ $f = ViceHook.dll ] && echo "$new_hook" || echo "$new_menu")
+        want=$(sha "$bin/$f")
         if [ -e "$to.off" ] || [ -e "$to.disabled" ]; then
             printf '  %-16s %s\n' "$f" "is turned off here, not installed"
             continue
@@ -129,6 +149,7 @@ if [ $found -eq 0 ]; then
     echo "No mods folder found. Run the game once under its layer, or give --mods-folder <dir> or --prefix <dir>."
     exit 1
 fi
+[ $winmac -eq 1 ] && echo "WinMac loads the mods folder only with WINMAC_MODS=1: start it with WINMAC_MODS=1 in front, as the README says."
 [ $dry -eq 1 ] && echo "Dry run: nothing was changed."
 if [ $failed -gt 0 ]; then echo "$failed file(s) not installed: see above."; exit 1; fi
 exit 0

@@ -10,18 +10,26 @@
 #                                            files to build\release-v0.6.0 and check each one's attestation and
 #                                            .sha256. A tag already made (here or on origin) must be on HEAD. Test
 #                                            those files in the game, then:
-#   pwsh tools/release.ps1 0.6.0 -Finish     publish the draft (only if it still holds exactly those files), mark the
+#   pwsh tools/release.ps1 0.6.0 -Finish -Pass <file>
+#                                            with the in-game release pass's record of those files (docs/TESTING.md):
+#                                            publish the draft (only if it still holds exactly those files), mark the
 #                                            release before as older, add bin's two SHA-256 to installer/install.ps1's
 #                                            table on main and push, and push template/ and template-lua/ to their
 #                                            template repos (made on first use)
+#   pwsh tools/release.ps1 0.6.0 -Finish -Pass <file> -PassWaived "<reason>"
+#                                            the same, for a pass whose record says the vodka setup was not run (it
+#                                            can't run on a Remote Desktop session). Every setup that ran must still be
+#                                            clean, and the reason goes into the installer commit's message
 #
 # A dry run of the release workflow itself, from main, with no tag: gh workflow run release.yml -f version=0.6.0. It
 # makes the draft dryrun-v0.6.0, titled DRY RUN, to delete after a look.
 #
 # Needs: Visual Studio 2022 (C++), CMake, Python, git, and gh signed in (a plain run reads the published releases). The
 # site mirror is not done here: the steps for projects.ethanaldrich.net are printed at the end.
-param([Parameter(Mandatory)][string]$Version, [switch]$Publish, [switch]$Finish)
+param([Parameter(Mandatory)][string]$Version, [switch]$Publish, [switch]$Finish, [string]$Pass, [string]$PassWaived)
 $ErrorActionPreference = 'Stop'
+# -Pass as given, from the folder this was started in: the line after moves to the repository
+if ($Pass) { $Pass = [IO.Path]::GetFullPath($Pass, (Get-Location).Path) }
 Set-Location (Split-Path $PSScriptRoot)
 
 # No param block: a named parameter takes any flag that starts its name (-w was read as -what), and CmdletBinding's
@@ -95,6 +103,8 @@ if (-not ($Publish -or $Finish)) {
         Run build\Release\crashtest.exe build\Release\testplugin.asi
         Run build\Release\oldhost.exe
         Run build\Release\oldpluginhost.exe
+        Run build\Release\nettest.exe
+        Run build\Release\jstest.exe
         Run build\Release\loadertest.exe build\loader\Release\xinput1_4.dll build\Release\fakehook_lean.dll
         Run pwsh -NoProfile -File tests\releasetest.ps1
         Run powershell -NoProfile -ExecutionPolicy Bypass -File tests\installtest.ps1 build\Release
@@ -102,6 +112,12 @@ if (-not ($Publish -or $Finish)) {
         if (Select-String -Path sdk/abi/exports.txt -Pattern '^\w+  next  ' -Quiet) {
             throw "sdk/abi/exports.txt has exports whose first release is 'next': set them to $Version"
         }
+        # Version notes: "Since next" in the docs, the headers and the type stubs stands for the release being cut.
+        # tools/doccheck.py since-next $Version turns it into the number (run it and commit before -Publish, so the tag
+        # carries the real numbers); this fails while one is left, or a note says a release that is not the first with it.
+        Run python tools/nativenames.py check
+        Run python tools/doccheck.py selftest
+        Run python tools/doccheck.py release $Version
         Run python tools/abi.py selftest
         Run python tools/abi.py check build\Release\ViceHook.dll
 
@@ -111,6 +127,7 @@ if (-not ($Publish -or $Finish)) {
             if ((git hash-object $original) -ne (git hash-object $copy)) { throw "${copy} is not the same as ${original}: copy it in" }
         }
         foreach ($h in Get-ChildItem sdk/inc/*.h) { Same $h.FullName "template/SDK/inc/$($h.Name)" }
+        foreach ($f in Get-ChildItem sdk/sim -File) { Same $f.FullName "template/SDK/sim/$($f.Name)" }
         Same tools/natives.lua template-lua/tools/natives.lua
         Same tools/natives.lua examples/garage/tools/natives.lua
         Same tools/vh.d.lua template-lua/tools/vh.d.lua
@@ -203,6 +220,10 @@ if (-not ($Publish -or $Finish)) {
             New-Item -ItemType Directory -Force "$stage\other-names" | Out-Null
             Copy-Item $loaderFiles $stage
             Copy-Item (Get-ChildItem build\loader\Release\*.dll | Where-Object Name -ne 'xinput1_4.dll').FullName "$stage\other-names"
+            # Kelvaroq's adapter (loader\kelvaroq.cpp): Kelvaroq takes a script hook, not a proxy DLL (loader\LOADER.md)
+            if (-not (Test-Path build\Release\ViceHookKelvaroq.dll)) { throw 'the loader zip needs build\Release\ViceHookKelvaroq.dll' }
+            New-Item -ItemType Directory -Force "$stage\kelvaroq" | Out-Null
+            Copy-Item build\Release\ViceHookKelvaroq.dll "$stage\kelvaroq"
             Compress-Archive -Path "$stage\*" -DestinationPath $loaderZip -Force
             Write-Sha256 $loaderZip
         }
@@ -211,6 +232,25 @@ if (-not ($Publish -or $Finish)) {
         $confZip = "ViceHook-conformance-$Version-x64.zip"
         Compress-Archive -Path build\Release\ViceHookConformance.asi, sdk\conformance\README.md -DestinationPath $confZip -Force
         Write-Sha256 $confZip
+
+        # C# scripts: ViceHook.NET.asi and its managed half (dotnet\), for players with the .NET 8 runtime. A zip of its
+        # own, as the installer copies only bin's top-level files and most players have no .NET 8.
+        $netZip = "ViceHook-dotnet-$Version-x64.zip"
+        $stage = 'build\dotnet-stage'
+        if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+        New-Item -ItemType Directory -Force "$stage\dotnet\scripts", "$stage\examples" | Out-Null
+        Copy-Item build\Release\ViceHook.NET.asi, docs\csharp.md $stage
+        Copy-Item build\Release\dotnet\* "$stage\dotnet" -Exclude *.pdb
+        Copy-Item examples\csharp\*.cs "$stage\examples"
+        Compress-Archive -Path "$stage\*" -DestinationPath $netZip -Force
+        Write-Sha256 $netZip
+
+        # The VS Code extension (vscode/), for "Extensions: Install from VSIX...": its natives current, its tests, then packed
+        $vsix = "vicehook-$Version.vsix"
+        Run python tools/vscodenatives.py check
+        Run node vscode/test/test.js
+        Run python tools/vsix.py $vsix $Version
+        Write-Sha256 $vsix
 
         # Every release page ends with the same links, kept once in footer.md: change them there, not in each
         # release's notes. The release workflow posts this page.
@@ -269,7 +309,8 @@ if ($Publish) {
     if (Test-Path $draft) { Remove-Item $draft -Recurse -Force }
     Run gh release download "v$Version" -D $draft
     if (-not (Test-Path "$draft\$zip")) { throw "the draft has no $zip" }
-    foreach ($z in Get-ChildItem "$draft\*.zip") {
+    if (-not (Test-Path "$draft\vicehook-$Version.vsix")) { throw "the draft has no vicehook-$Version.vsix" }
+    foreach ($z in Get-ChildItem "$draft\*.zip", "$draft\*.vsix") {
         Run gh attestation verify $z.FullName -R 0x000NULL/vicehook
         if (-not (Test-Path "$($z.FullName).sha256")) { throw "the draft has no $($z.Name).sha256" }
         $want = (Get-Content "$($z.FullName).sha256" -Raw).Split(' ')[0]
@@ -292,6 +333,36 @@ if ($Finish) {
         throw "git config user.email here is not the tagged commit's author ($(git log -1 --format=%ae "v$Version")): set it in this clone first"
     }
     if (-not (Test-Path "$draft\$zip")) { throw "no $draft\${zip}: run tools/release.ps1 $Version -Publish first" }
+    # Only files that passed the in-game release pass go out (docs/TESTING.md). Its record says which ViceHook.dll it
+    # ran, each setup's two runs and every crash file; it must be for this zip's ViceHook.dll, with all four setups clean.
+    if (-not $Pass) { throw "-Finish needs -Pass <file>: the release pass's record of these files (docs/TESTING.md)" }
+    if (-not (Test-Path $Pass)) { throw "no pass file $Pass" }
+    $record = @(Get-Content $Pass)
+    $dll = (Get-BinHash "$draft\$zip")['ViceHook.dll']
+    # -PassWaived lets a setup the record says was not run go; only vodka, which needs the console session. A setup
+    # that ran and failed is never waived.
+    $waivable = @('vodka')
+    if ($PSBoundParameters.ContainsKey('PassWaived')) {
+        if (-not $PassWaived.Trim() -or $PassWaived.Length -gt 80 -or $PassWaived -match '[\r\n]') {
+            throw '-PassWaived needs a short reason on one line (80 characters at most) for the installer commit'
+        }
+    }
+    $notRun = @($record | Where-Object { $_ -match '^setup (\S+): not run; ' } | ForEach-Object { ($_ -split ':')[0].Substring(6) })
+    $result = 'result: CLEAN'
+    if ($notRun) {
+        if (-not $PassWaived) { throw "the pass file $Pass has setups not run ($($notRun -join ', ')): -Finish needs -PassWaived `"<reason>`" for that" }
+        $bad = @($notRun | Where-Object { $_ -notin $waivable })
+        if ($bad) { throw "the pass file $Pass has setups not run that can't be waived: $($bad -join ', ')" }
+        $result = "result: CLEAN, NOT RUN: $($notRun -join ', ')"
+    }
+    foreach ($line in "release pass: ViceHook $Version", "ViceHook.dll sha256: $dll", 'crash files: 0', $result) {
+        if ($record -notcontains $line) { throw "the pass file $Pass lacks '$line': -Finish publishes only files whose release pass was clean" }
+    }
+    foreach ($setup in 'nomenu', 'kerosene', 'menu', 'vodka') {
+        if ($setup -in $notRun) { continue }
+        if (-not ($record -match "^setup ${setup}: clean; runs 2,")) { throw "the pass file $Pass has no clean '$setup' setup with 2 runs" }
+    }
+    $waived = if ($notRun) { " (release pass: $($notRun -join ', ') not run: $($PassWaived.Trim()))" } else { '' }
     # Only what was tested goes out: a re-run of the workflow puts new bytes in the draft.
     $id = Run gh release view "v$Version" --json databaseId -q .databaseId
     $assets = Run gh api "repos/0x000NULL/vicehook/releases/$id/assets" | ConvertFrom-Json
@@ -334,7 +405,7 @@ if ($Finish) {
     $binHash = Get-BinHash "$draft\$zip"
     & tools/add-official.ps1 installer/install.ps1 $Version $binHash['ViceHook.dll'] $binHash['ViceMenu.asi']
     git diff --quiet installer/install.ps1
-    if ($LASTEXITCODE) { Run git commit -q -m "Installer: $Version's files are official builds" installer/install.ps1 }
+    if ($LASTEXITCODE) { Run git commit -q -m "Installer: $Version's files are official builds$waived" installer/install.ps1 }
     Run git push origin HEAD:main
 
     # Each template goes to its own GitHub template repo as one commit per release. ViceHook keeps the originals:
@@ -367,6 +438,7 @@ if ($Finish) {
     }
     Publish-Template template vicehook-plugin-template 'Start a C++ plugin (.asi) for ViceHook, the GTA VI script hook: builds as it is, with a one-item menu.'
     Publish-Template template-lua vicehook-lua-template 'Start a Lua mod for ViceMenu (ViceHook 0.9.0 or newer, GTA VI), with offline tests against a stand-in game.'
+    Publish-Template template-rust vicehook-rust-template 'Start a Rust plugin (.asi) for ViceHook, the GTA VI script hook: builds as it is, F7 puts a car in front of you.'
 }
 
 Write-Host @"

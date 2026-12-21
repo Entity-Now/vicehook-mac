@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <intrin.h>
+#include <map>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -59,6 +62,7 @@ struct Sub {
 
 std::recursive_mutex g_lock;  // a callback may register another
 Plugin g_plugins[kMaxPlugins];
+std::atomic<HMODULE> g_pluginModules[kMaxPlugins];  // g_plugins[i].module, for viseIsPlugin: readable from any thread without g_lock
 Script g_scripts[kMaxScripts];
 std::vector<Key> g_keys;
 std::vector<Hook> g_hooks;
@@ -473,9 +477,185 @@ vise_status_t VISE_CALL hReadLog(void*, uint64_t after, vise_log_line_fn fn, voi
 
 }  // namespace
 
+// ---- vise_menu_ext_v1 (D2): the extension table vise-menu.asi gives other VISE plugins (its ABI 1.1: submenus,
+// actions, toggles, a toggle's state, whether the menu is open), as pages of ViceHook's own menu registry, which
+// ViceMenu shows under Plugins. A VISE plugin finds it with GetModuleHandle("vise-menu.asi") and GetProcAddress:
+// its imports of GetModuleHandleW and GetModuleHandleA are pointed at ViceHook's when it loads, which answer that one
+// name with ViceHook.dll, which exports vise_menu_get_ext_v1. Layout from VISE's sdk/examples/custom_menu_plugin.cpp
+// (MIT). Items can't be taken off ViceHook's registry: unregister answers VISE_ERR_NOT_SUPPORTED.
+namespace {
+typedef uint64_t MenuHandle;
+struct MenuExtV1 {
+    uint32_t size;
+    uint16_t major, minor;
+    vise_status_t(VISE_CALL* registerSubmenu)(const char*, const char*, const char*, MenuHandle*);
+    vise_status_t(VISE_CALL* unregisterSubmenu)(MenuHandle);
+    vise_status_t(VISE_CALL* registerAction)(const char*, const char*, const char*, void(VISE_CALL*)(void*), void*, MenuHandle*);
+    vise_status_t(VISE_CALL* registerToggle)(const char*, const char*, const char*, int32_t, void(VISE_CALL*)(void*, int32_t), void*, MenuHandle*);
+    vise_status_t(VISE_CALL* unregisterItem)(MenuHandle);
+    vise_status_t(VISE_CALL* setToggleState)(MenuHandle, int32_t);
+    int32_t(VISE_CALL* isMenuOpen)();
+};
+struct MenuCall { void* fn; void* user; bool toggle; };
+std::map<std::pair<HMODULE, std::string>, int> g_menuPages;  // a plugin's page_id -> ViceHook page
+HMODULE callerOf(void* ret) {
+    HMODULE m = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(ret), &m);
+    return m;
+}
+int menuPageFor(HMODULE m, const char* pageId, const char* title) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    auto it = g_menuPages.find({m, pageId});
+    if (it != g_menuPages.end()) return it->second;
+    const int page = menuPageAdd(m, title && *title ? title : pageId);
+    if (page > 0) g_menuPages[{m, pageId}] = page;
+    return page;
+}
+void menuCall(int, int, int value, void* ctx) {
+    auto* c = static_cast<MenuCall*>(ctx);
+    if (c->toggle) reinterpret_cast<void(VISE_CALL*)(void*, int32_t)>(c->fn)(c->user, value);
+    else reinterpret_cast<void(VISE_CALL*)(void*)>(c->fn)(c->user);
+}
+vise_status_t menuItem(HMODULE m, const char* pageId, const char* label, int kind, int value, void* fn, void* user, MenuHandle* out) {
+    if (!pageId || !*pageId || !label || !*label || !fn) return VISE_ERR_INVALID_ARG;
+    const int page = menuPageFor(m, pageId, nullptr);
+    if (page <= 0) return VISE_ERR_INVALID_ARG;
+    // shortcut: the MenuCall is never freed (a few bytes per item and reload); free it in menuDrop if that grows
+    VhMenuItem it{sizeof(VhMenuItem), kind, label, nullptr, value, 0, 0, 0, 0, menuCall, new MenuCall{fn, user, kind == VH_ITEM_TOGGLE}};
+    const int item = menuItemAdd(page, &it);
+    if (item < 0) return VISE_ERR_INVALID_ARG;
+    if (out) *out = (static_cast<uint64_t>(page) << 32) | static_cast<uint32_t>(item + 1);
+    return VISE_OK;
+}
+vise_status_t VISE_CALL mxRegisterSubmenu(const char* pageId, const char* title, const char*, MenuHandle* out) {
+    if (!pageId || !*pageId) return VISE_ERR_INVALID_ARG;
+    const int page = menuPageFor(callerOf(_ReturnAddress()), pageId, title);
+    if (page <= 0) return VISE_ERR_INVALID_ARG;
+    if (out) *out = static_cast<uint64_t>(page) << 32;
+    return VISE_OK;
+}
+vise_status_t VISE_CALL mxUnregister(MenuHandle) { return VISE_ERR_NOT_SUPPORTED; }
+vise_status_t VISE_CALL mxRegisterAction(const char* pageId, const char* label, const char*, void(VISE_CALL* fn)(void*), void* user, MenuHandle* out) {
+    return menuItem(callerOf(_ReturnAddress()), pageId, label, VH_ITEM_ACTION, 0, reinterpret_cast<void*>(fn), user, out);
+}
+vise_status_t VISE_CALL mxRegisterToggle(const char* pageId, const char* label, const char*, int32_t initial, void(VISE_CALL* fn)(void*, int32_t), void* user, MenuHandle* out) {
+    return menuItem(callerOf(_ReturnAddress()), pageId, label, VH_ITEM_TOGGLE, initial ? 1 : 0, reinterpret_cast<void*>(fn), user, out);
+}
+vise_status_t VISE_CALL mxSetToggle(MenuHandle h, int32_t on) {
+    if (!(h & 0xFFFFFFFF)) return VISE_ERR_INVALID_ARG;
+    return menuItemSet(static_cast<int>(h >> 32), static_cast<int>((h & 0xFFFFFFFF) - 1), on ? 1 : 0) ? VISE_OK : VISE_ERR_NOT_FOUND;
+}
+int32_t VISE_CALL mxIsMenuOpen() { return inputBlocked(VH_BLOCK_KEYBOARD) ? 1 : 0; }
+const MenuExtV1 g_menuExt = {sizeof(MenuExtV1), 1, 1, mxRegisterSubmenu, mxUnregister, mxRegisterAction, mxRegisterToggle, mxUnregister, mxSetToggle, mxIsMenuOpen};
+
+// The module that exports vise_menu_get_ext_v1: ViceHook.dll, or a test exe built with this file
+HMODULE WINAPI myGetModuleHandleW(LPCWSTR name) {
+    if (name && (!_wcsicmp(name, L"vise-menu.asi") || !_wcsicmp(name, L"vise-menu"))) return callerOf(const_cast<MenuExtV1*>(&g_menuExt));
+    return GetModuleHandleW(name);
+}
+HMODULE WINAPI myGetModuleHandleA(LPCSTR name) {
+    if (name && (!_stricmp(name, "vise-menu.asi") || !_stricmp(name, "vise-menu"))) return callerOf(const_cast<MenuExtV1*>(&g_menuExt));
+    return GetModuleHandleA(name);
+}
+void patchModuleLookups(HMODULE module);
+// Some find vise-menu.asi by walking the loaded modules and reading each one's file name (Modmee's core:
+// K32EnumProcessModules, then GetModuleFileNameW): to those, ViceHook's own file is "vise-menu.asi" in its folder
+DWORD fileNameAsMenu(HMODULE m, wchar_t* out, DWORD size) {
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(m, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 0;
+    std::wstring s(path, n);
+    s = s.substr(0, s.find_last_of(L"\\/") + 1) + L"vise-menu.asi";
+    if (!size) return SetLastError(ERROR_INSUFFICIENT_BUFFER), 0;
+    const DWORD copied = static_cast<DWORD>(std::min<size_t>(s.size(), size - 1));
+    wmemcpy(out, s.c_str(), copied), out[copied] = 0;
+    if (copied < s.size()) return SetLastError(ERROR_INSUFFICIENT_BUFFER), size;
+    return copied;
+}
+DWORD WINAPI myGetModuleFileNameW(HMODULE m, LPWSTR out, DWORD size) {
+    if (m && m == callerOf(const_cast<MenuExtV1*>(&g_menuExt))) return fileNameAsMenu(m, out, size);
+    return GetModuleFileNameW(m, out, size);
+}
+DWORD WINAPI myGetModuleFileNameA(HMODULE m, LPSTR out, DWORD size) {
+    if (m && m == callerOf(const_cast<MenuExtV1*>(&g_menuExt))) {
+        wchar_t w[MAX_PATH];
+        const DWORD n = fileNameAsMenu(m, w, MAX_PATH);
+        if (!n || !size) return n;
+        const int got = WideCharToMultiByte(CP_ACP, 0, w, static_cast<int>(n), out, static_cast<int>(size - 1), nullptr, nullptr);
+        out[got > 0 ? got : 0] = 0;
+        return got > 0 ? static_cast<DWORD>(got) : 0;
+    }
+    return GetModuleFileNameA(m, out, size);
+}
+// A plugin's own DLLs (Modmee's modmee_core.dll, which modmee.asi loads itself and which asks for vise-menu.asi) get
+// the same lookups: the plugin's LoadLibrary imports point here, and what they load is patched as it loads
+HMODULE WINAPI myLoadLibraryW(LPCWSTR name) {
+    HMODULE m = LoadLibraryW(name);
+    if (m) patchModuleLookups(m);
+    return m;
+}
+HMODULE WINAPI myLoadLibraryA(LPCSTR name) {
+    HMODULE m = LoadLibraryA(name);
+    if (m) patchModuleLookups(m);
+    return m;
+}
+HMODULE WINAPI myLoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
+    HMODULE m = LoadLibraryExW(name, file, flags);
+    if (m && !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) patchModuleLookups(m);
+    return m;
+}
+HMODULE WINAPI myLoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags) {
+    HMODULE m = LoadLibraryExA(name, file, flags);
+    if (m && !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) patchModuleLookups(m);
+    return m;
+}
+// Points MODULE's imports of GetModuleHandleW and GetModuleHandleA (from any DLL) at the two above, and its
+// LoadLibrary imports at the four above, and GetModuleFileName at the two that call ViceHook vise-menu.asi. A system
+// DLL is left alone.
+void patchModuleLookups(HMODULE module) {
+    if (module == callerOf(const_cast<MenuExtV1*>(&g_menuExt))) return;  // ViceHook itself: these call its own imports
+    wchar_t path[MAX_PATH];
+    if (GetModuleFileNameW(module, path, MAX_PATH)) {
+        wchar_t sys[MAX_PATH];
+        const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+        if (n && !_wcsnicmp(path, sys, n)) return;
+    }
+    auto* base = reinterpret_cast<uint8_t*>(module);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    for (auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; d++) {
+        if (!d->OriginalFirstThunk) continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->OriginalFirstThunk);
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const char* fn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData)->Name;
+            void* to = !strcmp(fn, "GetModuleHandleW") ? reinterpret_cast<void*>(myGetModuleHandleW)
+                     : !strcmp(fn, "GetModuleHandleA") ? reinterpret_cast<void*>(myGetModuleHandleA)
+                     : !strcmp(fn, "LoadLibraryW") ? reinterpret_cast<void*>(myLoadLibraryW)
+                     : !strcmp(fn, "LoadLibraryA") ? reinterpret_cast<void*>(myLoadLibraryA)
+                     : !strcmp(fn, "LoadLibraryExW") ? reinterpret_cast<void*>(myLoadLibraryExW)
+                     : !strcmp(fn, "LoadLibraryExA") ? reinterpret_cast<void*>(myLoadLibraryExA)
+                     : !strcmp(fn, "GetModuleFileNameW") ? reinterpret_cast<void*>(myGetModuleFileNameW)
+                     : !strcmp(fn, "GetModuleFileNameA") ? reinterpret_cast<void*>(myGetModuleFileNameA) : nullptr;
+            if (!to) continue;
+            DWORD old;
+            if (VirtualProtect(&slots->u1.Function, 8, PAGE_READWRITE, &old)) {
+                slots->u1.Function = reinterpret_cast<ULONGLONG>(to);
+                VirtualProtect(&slots->u1.Function, 8, old, &old);
+            }
+        }
+    }
+}
+}  // namespace
+
+extern "C" __declspec(dllexport) const void* VISE_CALL vise_menu_get_ext_v1() { return &g_menuExt; }
+
 bool viseLoad(HMODULE module, const char* name) {
     auto init = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(module, "vise_plugin_init"));
     if (!init) return false;
+    patchModuleLookups(module);  // before its init, which may look for vise-menu.asi
     int slot = -1;
     {
         std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -485,6 +665,7 @@ bool viseLoad(HMODULE module, const char* name) {
         Plugin& p = g_plugins[slot];
         p = Plugin{};
         p.module = module, p.name = name;
+        g_pluginModules[slot].store(module);
         p.host = {sizeof(vise_host_api_v1), VISE_ABI_MAJOR, VISE_ABI_MINOR, &p,
                   hLog, hRegisterTick, hUnregisterTick, hQueryCapability, hRegisterUi, hUnregisterUi,
                   hInvokeNative, hInvokeInterface, hResolveNativeName, hIsMenuOpen, hTargetImage,
@@ -519,8 +700,11 @@ void viseUnload(HMODULE module) {
         if (p.module != module) continue;
         auto down = reinterpret_cast<vise_plugin_shutdown_fn>(GetProcAddress(module, "vise_plugin_shutdown"));
         if (down && !guardShutdown(down, &p.host)) vhLog("VISE plugin %s: vise_plugin_shutdown faulted", p.name.c_str());
+        g_pluginModules[&p - g_plugins].store(nullptr);
         p = Plugin{};
     }
+    for (auto it = g_menuPages.begin(); it != g_menuPages.end();)  // menuDrop takes the pages themselves
+        it = it->first.first == module ? g_menuPages.erase(it) : std::next(it);
     for (Script& s : g_scripts)
         if (s.module == module) s = Script{};
     g_keys.erase(std::remove_if(g_keys.begin(), g_keys.end(), [&](const Key& k) { return k.module == module; }), g_keys.end());
@@ -531,6 +715,13 @@ void viseUnload(HMODULE module) {
     }), g_subs.end());
     g_hooks.erase(std::remove_if(g_hooks.begin(), g_hooks.end(), [&](const Hook& h) { return h.module == module; }),
                   g_hooks.end());  // hooksDrop removes the hooks themselves
+}
+
+bool viseIsPlugin(HMODULE module) {
+    if (!module) return false;
+    for (const auto& m : g_pluginModules)
+        if (m.load() == module) return true;
+    return false;
 }
 
 // Tests: the host table a plugin got, by its module.

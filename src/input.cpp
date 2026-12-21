@@ -11,11 +11,16 @@
 // every caller but ViceHook, which calls the originals.
 #define VICEHOOK_BUILDING
 #include <windows.h>
+#include <intrin.h>  // _ReturnAddress: the plugin that asks (B30)
 #include <xinput.h>
+
+#include <algorithm>
+#include "hidpad.h"
 
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "MinHook.h"
 #include "core.h"
@@ -52,13 +57,71 @@ bool keyBlocked(int vk) {
            GetTickCount64() - g_blockAt.load() < 500;
 }
 
-SHORT WINAPI hkKey(int vk) { return blocked(VH_BLOCK_KEYBOARD) || keyBlocked(vk) ? 0 : g_key(vk); }
+// B57: a VISE plugin that reads the keyboard itself (GetAsyncKeyState, Modmee's F5) also sees the keys the pipe or console "key" line
+// holds and the keys a [padkeys] pad combo holds, so pad players and test scripts can open it. Only for code of VISE plugins: the
+// game, the layers and the other readers get what they got before.
+constexpr int kPadKeys = 8;
+struct PadKey {
+    int vk;
+    WORD buttons;
+    uint8_t triggers;  // bit 0 LT, bit 1 RT
+};
+PadKey g_padKeys[kPadKeys];
+std::atomic<int> g_padKeyCount{0};
+std::atomic<uint64_t> g_padKeyHeld[4];  // one bit per virtual key a combo holds now
+std::atomic<ULONGLONG> g_padKeyAt;      // when the pad was read last: scripts stop in the pause menu, and a combo must not stay held
+bool padKeyHeld(int vk) {
+    return vk > 0 && vk < 256 && (g_padKeyHeld[vk >> 6].load(std::memory_order_relaxed) >> (vk & 63) & 1) &&
+           GetTickCount64() - g_padKeyAt.load(std::memory_order_relaxed) < 500;
+}
+// Code of a VISE plugin: its own module, or a file in a folder below the plugin folder (Modmee's core is loaded from modmee_core\).
+bool visePluginCode(const void* code) {
+    HMODULE m = moduleOf(code);
+    if (!m) return false;
+    if (viseIsPlugin(m)) return true;
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(m, path, MAX_PATH);
+    const std::wstring& dir = vhDir();
+    if (!n || n >= MAX_PATH || _wcsnicmp(path, dir.c_str(), dir.size()) != 0 || path[dir.size()] != L'\\') return false;
+    return wcschr(path + dir.size() + 1, L'\\') != nullptr;
+}
+bool (*g_pluginCode)(const void*) = visePluginCode;
+// The first few times a plugin is handed a key, ViceHook.log says which plugin, which key and from where, and whether the game's window is
+// in front (a plugin that wants the game in front, like Modmee's editor, ignores a key when it is not).
+void saySeen(int vk, const void* caller) {
+    static std::atomic<int> said[2];  // the key line, and a [padkeys] combo: each gets its own eight
+    if (said[keyPressedNow(vk) ? 0 : 1].fetch_add(1) >= 8) return;
+    wchar_t path[MAX_PATH] = L"";
+    if (const HMODULE m = moduleOf(caller)) GetModuleFileNameW(m, path, MAX_PATH);
+    const wchar_t* name = wcsrchr(path, L'\\');
+    char file[260] = "?";
+    WideCharToMultiByte(CP_UTF8, 0, name ? name + 1 : path, -1, file, sizeof(file), nullptr, nullptr);
+    DWORD pid = 0;
+    const HWND front = GetForegroundWindow();
+    if (front) GetWindowThreadProcessId(front, &pid);
+    vhLog("keys: 0x%02X read as down by %s (%s); the window in front is %s", vk, file, keyPressedNow(vk) ? "the key line" : "a [padkeys] combo",
+          pid == GetCurrentProcessId() ? "the game's" : "another program's");
+}
+SHORT keyFor(int vk, const void* caller) {
+    if (blocked(VH_BLOCK_KEYBOARD) || keyBlocked(vk)) return 0;
+    const SHORT s = g_key(vk);
+    if (s >= 0 && vk > 0 && vk < 256 && (keyPressedNow(vk) || padKeyHeld(vk)) && g_pluginCode(caller)) {
+        saySeen(vk, caller);
+        return static_cast<SHORT>(0x8001);
+    }
+    return s;
+}
+SHORT WINAPI hkKey(int vk) { return keyFor(vk, _ReturnAddress()); }
 
 // padPress (the console's and the pipe's "pad"): buttons held down for a moment, as if on a pad in slot 0. For test
 // scripts that drive the game and ViceMenu by pad where no keys file reaches (larp); never sent by ViceHook itself.
 std::atomic<WORD> g_press;
 std::atomic<ULONGLONG> g_pressUntil;
 WORD pressedNow() { return GetTickCount64() < g_pressUntil.load(std::memory_order_relaxed) ? g_press.load(std::memory_order_relaxed) : 0; }
+// The sticks padPress holds (LX, LY, RX, RY, XInput's way: up and right positive), 0 when it holds none.
+std::atomic<int16_t> g_pressAxes[4];
+std::atomic<bool> g_pressHasAxes;
+bool axesNow() { return GetTickCount64() < g_pressUntil.load(std::memory_order_relaxed) && g_pressHasAxes.load(std::memory_order_relaxed); }
 // How often the layer read the pad while a press was down (XInput slot 0, SDL buttons): said once it is over, so a
 // test script can tell a press the game never read from one it read and ignored.
 std::atomic<int> g_pressXinputReads, g_pressSdlReads;
@@ -67,16 +130,40 @@ std::atomic<bool> g_pressToSay;
 // polls a slot it sees as empty only now and then (2026-12-17: half the 500 ms presses were never read).
 std::atomic<bool> g_padPresent;
 
+// Research (B12, 2026-12-20): ViceHook.ini [debug] pad_probe=1 says, at most every 250 ms and 60 times, when the pad the game reads shows A down and
+// no ViceHook press holds it: whether the stray accepts seen every 10 s in the pause menu on homePC come from this layer.
+std::atomic<bool> g_padProbe;
+std::atomic<ULONGLONG> g_padProbeAt;
+std::atomic<int> g_padProbeSaid;
+void padProbeSay(const char* where) {
+    if (!g_padProbe.load(std::memory_order_relaxed) || g_padProbeSaid.load(std::memory_order_relaxed) >= 60) return;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG last = g_padProbeAt.load(std::memory_order_relaxed);
+    if (now - last < 250 || !g_padProbeAt.compare_exchange_strong(last, now)) return;
+    g_padProbeSaid.fetch_add(1, std::memory_order_relaxed);
+    vhLog("pad probe: %s reads A down with no ViceHook press held", where);
+}
+
 DWORD WINAPI hkPad(DWORD slot, XINPUT_STATE* state) {
     DWORD r = g_pad(slot, state);
     if (slot == 0 && state) {
         const WORD p = pressedNow();
-        if (p) g_pressXinputReads.fetch_add(1, std::memory_order_relaxed);
+        if (r == ERROR_SUCCESS && !p && (state->Gamepad.wButtons & XINPUT_GAMEPAD_A)) padProbeSay("XInput slot 0");
+        const bool axes = axesNow();
+        if (p || axes) g_pressXinputReads.fetch_add(1, std::memory_order_relaxed);
         else padPressSay();
-        if (r != ERROR_SUCCESS && (p || g_padPresent.load(std::memory_order_relaxed)))
+        if (r != ERROR_SUCCESS && (p || axes || g_padPresent.load(std::memory_order_relaxed)))
             memset(state, 0, sizeof(*state)), r = ERROR_SUCCESS;  // no pad there: one now
-        if (p) {
-            state->Gamepad.wButtons |= p;
+        if (p || axes) {
+            state->Gamepad.wButtons |= p & ~(kPadLT | kPadRT);
+            if (p & kPadLT) state->Gamepad.bLeftTrigger = 255;
+            if (p & kPadRT) state->Gamepad.bRightTrigger = 255;
+            if (axes) {
+                state->Gamepad.sThumbLX = g_pressAxes[0].load(std::memory_order_relaxed);
+                state->Gamepad.sThumbLY = g_pressAxes[1].load(std::memory_order_relaxed);
+                state->Gamepad.sThumbRX = g_pressAxes[2].load(std::memory_order_relaxed);
+                state->Gamepad.sThumbRY = g_pressAxes[3].load(std::memory_order_relaxed);
+            }
             state->dwPacketNumber = static_cast<DWORD>(GetTickCount64());  // changed state: a new packet number
         }
     }
@@ -173,6 +260,7 @@ bool sdlNav(int b) { return b == kSdlSouth || b == kSdlEast || (b >= kSdlUp && b
 
 bool __cdecl hkSdlButton(void* pad, int b) {
     bool down = g_sdlButton(pad, b);
+    if (down && b == kSdlSouth && !pressedNow()) padProbeSay("SDL");
     if (const WORD p = pressedNow()) {
         g_pressSdlReads.fetch_add(1, std::memory_order_relaxed);
         for (const auto& k : kSdlButtons)
@@ -191,6 +279,12 @@ bool __cdecl hkSdlButton(void* pad, int b) {
 
 int16_t __cdecl hkSdlAxis(void* pad, int a) {
     int16_t v = g_sdlAxis(pad, a);
+    if (const WORD p = pressedNow(); (a == kSdlLeftTrigger && (p & kPadLT)) || (a == kSdlRightTrigger && (p & kPadRT)))
+        v = 32767;
+    if (a >= kSdlLeftX && a <= kSdlRightY && axesNow()) {  // SDL's Y is down positive, XInput's up
+        const int16_t x = g_pressAxes[a].load(std::memory_order_relaxed);
+        v = (a == kSdlLeftY || a == kSdlRightY) ? static_cast<int16_t>(x == -32768 ? 32767 : -x) : x;
+    }
     if (a >= 0 && a < kSdlAxes) {
         ULONGLONG now = GetTickCount64();
         if (SdlSeen* s = sdlSlot(pad, now)) {
@@ -279,7 +373,9 @@ void pollPadsNow(ULONGLONG now) {
     g_anyPad = false;
     if (const WORD p = pressedNow()) {  // a padPress reaches plugins (ViceMenu) as well as the game
         XINPUT_GAMEPAD g{};
-        g.wButtons = p;
+        g.wButtons = p & ~(kPadLT | kPadRT);
+        g.bLeftTrigger = p & kPadLT ? 255 : 0;
+        g.bRightTrigger = p & kPadRT ? 255 : 0;
         merge(g);
     }
     // An empty slot is asked again 2 s later. Slots that came up empty in the same frame are spread half a second
@@ -329,6 +425,12 @@ void pollPadsNow(ULONGLONG now) {
         }
         if (bits || !g_padKind) g_padKind = g_sdlKind[i];
     }
+    // PlayStation pads from their HID reports (src/hidpad.cpp): larp builds that read them without SDL
+    XINPUT_GAMEPAD hid[4];
+    for (int i = 0, n = hidPadsRead(hid, 4); i < n; i++) {
+        merge(hid[i]);
+        if (hid[i].wButtons || !g_padKind) g_padKind = VH_PAD_PLAYSTATION;
+    }
 }
 
 
@@ -347,9 +449,24 @@ bool overGameWindow(POINT pt) {
     return pt.x >= 0 && pt.y >= 0 && pt.x < cr.right && pt.y < cr.bottom;
 }
 bool (*g_overGame)(POINT) = overGameWindow;  // a test puts its own here
+// A layer holds the cursor for its camera: pinned to a box of a few pixels (larp's keyboard-and-mouse mode: 1x1 at the
+// window's centre, put back every 50 ms). AT: where the cursor is.
+// A hidden cursor counts too: larp puts its clip back only while its own window is in front, so with another window
+// of the game's in front (ViceHook's overlay) the cursor is free but still hidden (M3 under larp, 2026-12-17).
+bool cursorHeldNow(POINT* at) {
+    RECT c{};
+    CURSORINFO ci{sizeof(ci)};
+    const bool pinned = GetClipCursor(&c) && c.right - c.left <= 4 && c.bottom - c.top <= 4;
+    const bool hidden = GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
+    return (pinned || hidden) && GetCursorPos(at);
+}
+bool (*g_held)(POINT*) = cursorHeldNow;  // a test puts its own here
+std::atomic<int32_t> g_ptrDx, g_ptrDy;  // VH_BLOCK_MOUSE_POINTER: mouse moves kept from the game, in pixels, not yet applied
+std::atomic<ULONGLONG> g_mouseMovedAt;  // B56: the mouse's last move (not one a program made)
 LRESULT CALLBACK mouseProc(int code, WPARAM msg, LPARAM l) {
     if (code != HC_ACTION) return CallNextHookEx(nullptr, code, msg, l);
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(l);
+    if (msg == WM_MOUSEMOVE && !(m->flags & LLMHF_INJECTED)) g_mouseMovedAt.store(GetTickCount64(), std::memory_order_relaxed);
     uint32_t bit = 0;
     bool down = false;
     switch (msg) {
@@ -362,8 +479,27 @@ LRESULT CALLBACK mouseProc(int code, WPARAM msg, LPARAM l) {
     }
     if (bit) down ? g_mouseButtons.fetch_or(bit) : g_mouseButtons.fetch_and(~bit);
     if (msg == WM_MOUSEWHEEL) g_mouseWheel += static_cast<short>(HIWORD(m->mouseData));
+    // A held cursor doesn't move: a move's point is where it would have gone, so the step is from where it is
+    if (msg == WM_MOUSEMOVE && blocked(VH_BLOCK_MOUSE_POINTER) && g_held == cursorHeldNow) {  // the log, not under a test
+        static ULONGLONG said = 0;
+        if (GetTickCount64() - said > 5000) {
+            said = GetTickCount64();
+            RECT r{};
+            POINT c{};
+            GetClipCursor(&r), GetCursorPos(&c);
+            CURSORINFO ci{sizeof(ci)};
+            GetCursorInfo(&ci);
+            vhLog("input: pointer: a move to %ld %ld; cursor at %ld %ld (shown %d), clip %ld %ld to %ld %ld; held %d, over the game %d",
+                  m->pt.x, m->pt.y, c.x, c.y, (ci.flags & CURSOR_SHOWING) != 0, r.left, r.top, r.right, r.bottom, cursorHeldNow(&c),
+                  g_overGame(c));
+        }
+    }
+    if (POINT c{}; msg == WM_MOUSEMOVE && blocked(VH_BLOCK_MOUSE_POINTER) && !stoodDown() && g_held(&c) && g_overGame(c)) {
+        g_ptrDx += m->pt.x - c.x, g_ptrDy += m->pt.y - c.y;
+        return 1;
+    }
     if (!bit && msg != WM_MOUSEWHEEL) return CallNextHookEx(nullptr, code, msg, l);
-    const bool eat = blocked(VH_BLOCK_MOUSE) && !stoodDown() && g_overGame(m->pt) && !(bit && !down && (g_gameSaw & bit));
+    const bool eat = blocked(VH_BLOCK_MOUSE | VH_BLOCK_MOUSE_POINTER) && !stoodDown() && g_overGame(m->pt) && !(bit && !down && (g_gameSaw & bit));
     if (eat) return 1;
     if (bit) g_gameSaw = down ? g_gameSaw | bit : g_gameSaw & ~bit;
     return CallNextHookEx(nullptr, code, msg, l);
@@ -378,15 +514,192 @@ DWORD WINAPI mouseThread(void*) {
 }
 }  // namespace
 
-// For selftest: the hook's message handling without a real mouse, and where the game's window is
-LRESULT mouseHookForTest(WPARAM msg, MSLLHOOKSTRUCT* m, bool (*over)(POINT)) {
-    auto was = g_overGame;
-    g_overGame = over;
-    LRESULT r = mouseProc(HC_ACTION, msg, reinterpret_cast<LPARAM>(m));
-    g_overGame = was;
-    return r;
+// ---- B56: ViceHook.ini [ui] hide_cursor=1, off by default. The mouse cursor is hidden over the game's window once the
+// mouse has been still for 3 s over it, and comes back at the mouse's next move, so a player on a pad
+// doesn't see it in play. Windows asks the window under the cursor which cursor to show (WM_SETCURSOR), on that window's
+// own thread, so the game's window gets a window procedure of ViceHook's in front of its own: it answers "no cursor"
+// while hidden and hands everything else to the game's. Not while a plugin keeps the mouse pointer
+// (VH_BLOCK_MOUSE_POINTER, ViceMenu's pointer); a stand-down puts the game's procedure back.
+namespace {
+constexpr ULONGLONG kCursorStillMs = 3000;
+std::atomic<bool> g_hideCursorOn, g_cursorHidden;
+std::atomic<WNDPROC> g_gameProc;
+bool g_gameProcAnsi;
+std::atomic<HWND> g_cursorWnd;          // the window ViceHook's procedure is in front of
+std::atomic<ULONGLONG> g_cursorForceUntil;  // the console's "cursor hide MS" (test scripts): hidden until then
+std::atomic<int> g_cursorAnswered;  // WM_SETCURSORs answered with no cursor
+// A test asks the window's own thread which cursor it shows now: the message is posted (the window's thread may be
+// waiting on the asker's), and the answer goes into the VhCursorAnswer its lParam points at.
+const UINT kCursorAsk = RegisterWindowMessageW(L"ViceHookCursorAsk");
+LRESULT CALLBACK cursorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT && g_cursorHidden.load(std::memory_order_relaxed))
+        return SetCursor(nullptr), g_cursorAnswered.fetch_add(1), TRUE;
+    if (m == kCursorAsk && kCursorAsk && l && w == 0x56484341) {  // 'VHCA', so a stray message with that number is ignored
+        auto* a = reinterpret_cast<std::atomic<long long>*>(l);
+        a[0].store(reinterpret_cast<long long>(GetCursor())), a[1].store(g_cursorAnswered.load()), a[2].store(1);
+        return 1;
+    }
+    const WNDPROC prev = g_gameProc.load();
+    if (!prev) return g_gameProcAnsi ? DefWindowProcA(h, m, w, l) : DefWindowProcW(h, m, w, l);
+    return g_gameProcAnsi ? CallWindowProcA(prev, h, m, w, l) : CallWindowProcW(prev, h, m, w, l);
+}
+// The game's window: the largest visible window of this process that isn't ViceHook's overlay or a console. In front
+// or not: Windows asks the window under the cursor either way (homePC's game sits under another program's window).
+HWND gameWindow() {
+    struct Best { HWND h; long area; } best{nullptr, 0};
+    EnumWindows([](HWND h, LPARAM p) -> BOOL {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        wchar_t cls[64] = L"";
+        if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || !GetClassNameW(h, cls, 64) || !wcscmp(cls, L"ViceHookOverlay") ||
+            !wcscmp(cls, L"ConsoleWindowClass"))
+            return TRUE;
+        RECT r{};
+        GetClientRect(h, &r);
+        auto* b = reinterpret_cast<Best*>(p);
+        if (const long a = (r.right - r.left) * (r.bottom - r.top); a > b->area) *b = {h, a};
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&best));
+    return best.h;
+}
+bool putInFront(HWND h) {
+    const bool ansi = !IsWindowUnicode(h);
+    g_gameProcAnsi = ansi;
+    // the game's procedure is kept before ViceHook's goes in, so a message in between still reaches it
+    g_gameProc = reinterpret_cast<WNDPROC>(ansi ? GetWindowLongPtrA(h, GWLP_WNDPROC) : GetWindowLongPtrW(h, GWLP_WNDPROC));
+    const LONG_PTR was = ansi ? SetWindowLongPtrA(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&cursorProc))
+                              : SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&cursorProc));
+    if (!was) return vhLog("cursor: hide_cursor=1, but the game's window can't take ViceHook's procedure (error %lu)", GetLastError()), false;
+    g_gameProc = reinterpret_cast<WNDPROC>(was);
+    g_cursorWnd = h;
+    return vhLog("cursor: hide_cursor=1: the cursor hides over the game's window after %llu s without a mouse move", kCursorStillMs / 1000), true;
+}
+}  // namespace
+
+void cursorStart() { g_hideCursorOn = true; }
+// Script thread, each frame: what the cursor should be, looked at every 100 ms
+void cursorTick() {
+    if (!g_hideCursorOn.load(std::memory_order_relaxed) || stoodDown()) return;
+    static ULONGLONG lastAt;
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastAt < 100) return;
+    lastAt = now;
+    if (g_cursorWnd.load() && !IsWindow(g_cursorWnd.load())) g_cursorWnd = nullptr, g_cursorHidden = false;  // the window was made again
+    static ULONGLONG lookedAt;
+    if (!g_cursorWnd.load() && now - lookedAt >= 1000) {
+        lookedAt = now;
+        if (HWND found = gameWindow(); found && !putInFront(found)) g_hideCursorOn = false;
+    }
+    const HWND game = g_cursorWnd.load();
+    POINT pt{};
+    RECT cr{};
+    // the cursor over the game's client area, with no other window on top of it there
+    const bool over = game && GetCursorPos(&pt) && GetAncestor(WindowFromPoint(pt), GA_ROOT) == game && ScreenToClient(game, &pt) &&
+                      GetClientRect(game, &cr) && pt.x >= 0 && pt.y >= 0 && pt.x < cr.right && pt.y < cr.bottom;
+    const bool forced = now < g_cursorForceUntil.load(std::memory_order_relaxed);
+    const bool hide = forced || (over && now - g_mouseMovedAt.load(std::memory_order_relaxed) >= kCursorStillMs && !blocked(VH_BLOCK_MOUSE_POINTER));
+    if (const HWND w = g_cursorWnd.load(); hide != g_cursorHidden.load() && w) {
+        g_cursorHidden = hide;
+        // ask the window again now, so the change shows without waiting for a move
+        PostMessageW(w, WM_SETCURSOR, reinterpret_cast<WPARAM>(w), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+}
+bool cursorHiddenNow() { return g_cursorHidden.load(); }
+// selftest: ViceHook's procedure put in front of H, and the cursor said hidden or not
+bool cursorPutInFrontForTest(HWND h) { return putInFront(h); }
+void cursorHideForTest(bool on) { g_cursorHidden = on; }
+// The game's procedure back, if ViceHook's is still the one in front (another program may have put its own there since)
+void cursorStandDown() {
+    g_cursorHidden = false;
+    const HWND w = g_cursorWnd.load();
+    if (!w || !IsWindow(w)) return;
+    const LONG_PTR now = g_gameProcAnsi ? GetWindowLongPtrA(w, GWLP_WNDPROC) : GetWindowLongPtrW(w, GWLP_WNDPROC);
+    if (now != reinterpret_cast<LONG_PTR>(&cursorProc) || !g_gameProc.load()) return;
+    g_gameProcAnsi ? SetWindowLongPtrA(w, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_gameProc.load()))
+                   : SetWindowLongPtrW(w, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_gameProc.load()));
+    g_cursorWnd = nullptr;
+}
+// The console's cursor line (any thread): "cursor" says the state; "cursor hide MS" (0 to 10000) keeps it hidden that
+// long, for test scripts that can't move the mouse; "cursor off" puts the game's procedure back for good.
+std::string cursorCommand(const std::vector<std::string>& t) {
+    if (t.size() >= 2 && (t[1] == "off" || t[1] == "OFF")) {
+        g_hideCursorOn = false;
+        cursorStandDown();
+        return "cursor: hide_cursor off, the game window's own procedure back";
+    }
+    if (t.size() == 3 && (t[1] == "hide" || t[1] == "HIDE")) {
+        const long ms = atol(t[2].c_str());
+        if (ms < 0 || ms > 10000) return "cursor hide MS: 0 to 10000";
+        g_cursorForceUntil = ms ? GetTickCount64() + ms : 0;
+        return "cursor: kept hidden for " + std::to_string(ms) + " ms";
+    }
+    char s[200];
+    const HWND w = g_cursorWnd.load();
+    snprintf(s, sizeof(s), "cursor: hide_cursor %s; in front of the game window %p: %s; hidden %d; mouse still %llu ms", g_hideCursorOn.load() ? "on" : "off",
+             static_cast<void*>(w), w ? "yes" : "not yet", g_cursorHidden.load() ? 1 : 0,
+             static_cast<unsigned long long>(GetTickCount64() - g_mouseMovedAt.load()));
+    return s;
 }
 
+// ---- B56: ViceHook.ini [ui] skip_intro=1, off by default. The one start-up screen that waits for a press is the dark
+// "ACCOUNT PICKER (Y) / PLAYER (A)" screen (larp and VODKA, 2026-12-20: with no press the boot stayed on it 2 minutes;
+// after A, the painted loading scene and the loading art run into the world by themselves). So from ViceHook's start
+// until the game's scripts first run, A is pressed on pad slot 0 every 2 s, the same way the console's "pad" does: into
+// the game's own pad reads, so the window doesn't have to be in front. Never Y. It gives up after 3 minutes.
+namespace {
+// The presses: A every EVERY ms while STARTED() is false, for at most LIMIT ms. Gives the number of presses.
+int introSkipRun(bool (*started)(), DWORD every, ULONGLONG limit) {
+    const ULONGLONG start = GetTickCount64();
+    const bool padWas = g_padPresent.load();
+    int presses = 0;
+    while (!started() && !stoodDown() && GetTickCount64() - start < limit) {
+        padPress(XINPUT_GAMEPAD_A, 300, nullptr);
+        presses++;
+        Sleep(every);
+    }
+    if (!padWas) g_padPresent = false;  // a pad that wasn't there before isn't left connected
+    return presses;
+}
+DWORD WINAPI introSkipThread(void*) {
+    const ULONGLONG start = GetTickCount64();
+    const int presses = introSkipRun(scriptsStarted, 2000, 180000);
+    vhLog("skip_intro: pressed A %d times over %llu s, %s", presses, (GetTickCount64() - start) / 1000,
+          scriptsStarted() ? "until the game's scripts ran" : stoodDown() ? "until a stand-down" : "and gave up (no game script ran in 3 minutes)");
+    return 0;
+}
+}  // namespace
+// selftest: the presses with its own "started" and times
+int introSkipRunForTest(bool (*started)(), DWORD every, ULONGLONG limit) { return introSkipRun(started, every, limit); }
+void introSkipStart() {
+    if (HANDLE t = CreateThread(nullptr, 0, introSkipThread, nullptr, 0, nullptr)) CloseHandle(t);
+    vhLog("skip_intro: A pressed every 2 s until the game's scripts run (ViceHook.ini [ui] skip_intro=1)");
+}
+
+// For selftest: the hook's message handling without a real mouse, and where the game's window is
+LRESULT mouseHookForTest(WPARAM msg, MSLLHOOKSTRUCT* m, bool (*over)(POINT), bool (*held)(POINT*)) {
+    auto was = g_overGame;
+    auto wasHeld = g_held;
+    g_overGame = over;
+    if (held) g_held = held;
+    LRESULT r = mouseProc(HC_ACTION, msg, reinterpret_cast<LPARAM>(m));
+    g_overGame = was, g_held = wasHeld;
+    return r;
+}
+// VH_BLOCK_MOUSE_POINTER under a layer holding the cursor (ACTIVE): a pointer the kept moves move, from the centre of a
+// W by H client area, into X and Y (0 to 1). False, the kept moves dropped, when not active.
+// shortcut: the pointer's place is kept without a lock, so one thread at a time should ask (ViceMenu's tick does)
+bool pointerStep(bool active, LONG w, LONG h, float* x, float* y) {
+    static bool on = false;
+    static float px = 0.5f, py = 0.5f;
+    if (!active || w <= 0 || h <= 0) return on = false, g_ptrDx = 0, g_ptrDy = 0, false;
+    if (!on) on = true, px = py = 0.5f;
+    px = std::clamp(px + static_cast<float>(g_ptrDx.exchange(0)) / w, 0.f, 1.f);
+    py = std::clamp(py + static_cast<float>(g_ptrDy.exchange(0)) / h, 0.f, 1.f);
+    *x = px, *y = py;
+    return true;
+}
+
+void padProbeStart() { g_padProbe = true; }
 void inputStart() {
     if (!hook(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState")),
               reinterpret_cast<void*>(&hkKey), &g_key))
@@ -399,6 +712,7 @@ void inputStart() {
         vhLog("input: XInputGetState %s", get ? "not hooked, pads cannot be blocked" : "missing, no XInput pads");
     }
     sdlFind(GetTickCount64());
+    hidPadsStart();
     if (HANDLE t = CreateThread(nullptr, 0, mouseThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
@@ -410,7 +724,8 @@ VH_API int getPadKind() {
 
 VH_API BOOL getMouseState(VhMouse* out) {
     if (!out || out->size < sizeof(VhMouse)) return FALSE;
-    out->buttons = g_mouseButtons, out->wheel = g_mouseWheel;
+    const bool withheld = inputOwnerWithheld(moduleOf(_ReturnAddress()));  // B30: no clicks for an owner under another
+    out->buttons = withheld ? 0 : g_mouseButtons.load(), out->wheel = withheld ? 0 : g_mouseWheel.load();
     out->x = out->y = 0, out->inside = FALSE;
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
@@ -422,6 +737,9 @@ VH_API BOOL getMouseState(VhMouse* out) {
         return FALSE;
     out->x = static_cast<float>(p.x) / cr.right, out->y = static_cast<float>(p.y) / cr.bottom;
     out->inside = p.x >= 0 && p.y >= 0 && p.x < cr.right && p.y < cr.bottom;
+    POINT c{};
+    if (pointerStep(blocked(VH_BLOCK_MOUSE_POINTER) && !stoodDown() && g_held(&c), cr.right, cr.bottom, &out->x, &out->y))
+        out->inside = TRUE;
     return TRUE;
 }
 
@@ -450,13 +768,15 @@ void padPressSay() {
 
 void padConnect() { g_padPresent = true; }
 
-void padPress(WORD buttons, DWORD ms) {
+void padPress(WORD buttons, DWORD ms, const int16_t* axes) {
     g_padPresent = true;
     padPressSay();  // the one before, if it wasn't said yet
     g_pressXinputReads = 0, g_pressSdlReads = 0;
     g_pressToSay = true;
     g_pressUntil.store(0, std::memory_order_relaxed);
     g_press.store(buttons, std::memory_order_relaxed);
+    for (int i = 0; i < 4; i++) g_pressAxes[i].store(axes ? axes[i] : 0, std::memory_order_relaxed);
+    g_pressHasAxes.store(axes != nullptr, std::memory_order_relaxed);
     g_pressUntil.store(GetTickCount64() + ms, std::memory_order_relaxed);
 }
 DWORD inputPadHookForTest(DWORD slot, void* state, void* original) {
@@ -466,6 +786,34 @@ DWORD inputPadHookForTest(DWORD slot, void* state, void* original) {
 
 // selftest.exe: the key reader the hook calls through, so blocking is checked with a key held and no key pressed.
 void inputKeySourceForTest(SHORT(WINAPI* fn)(int)) { g_key = fn; }
+SHORT inputKeyForTest(int vk, const void* caller, bool (*pluginCode)(const void*)) {  // tests: what a caller at CALLER reads for VK
+    g_pluginCode = pluginCode ? pluginCode : visePluginCode;
+    return keyFor(vk, caller);
+}
+void inputPadKeyAdd(int vk, WORD buttons, uint8_t triggers) {
+    const int n = g_padKeyCount.load();
+    if (n >= kPadKeys || vk <= 0 || vk >= 256 || (!buttons && !triggers)) return;
+    g_padKeys[n] = {vk, buttons, triggers};
+    g_padKeyCount.store(n + 1);
+}
+void inputPadKeysClear() {
+    g_padKeyCount.store(0);
+    for (auto& w : g_padKeyHeld) w.store(0);
+}
+// Each pad read (the keyboard poll): the keys the combos hold now.
+void inputPadKeysUpdate(WORD pad, uint8_t triggers) {
+    const int n = g_padKeyCount.load();
+    if (!n) return;
+    uint64_t held[4] = {};
+    for (int i = 0; i < n; i++) {
+        const PadKey& k = g_padKeys[i];
+        if ((pad & k.buttons) == k.buttons && (triggers & k.triggers) == k.triggers) held[k.vk >> 6] |= uint64_t(1) << (k.vk & 63);
+    }
+    for (int i = 0; i < 4; i++) g_padKeyHeld[i].store(held[i], std::memory_order_relaxed);
+    g_padKeyAt.store(GetTickCount64(), std::memory_order_relaxed);
+}
+PadSourceForTest inputPadSourceForTest(PadSourceForTest fn) { return std::exchange(g_pad, fn); }
+void inputPadPollForTest(ULONGLONG now) { pollPadsNow(now); }
 
 WORD padButtonsRaw() {
     pollPads();
@@ -487,7 +835,7 @@ PerfStat inputPerfTake() {
 }
 
 void inputEndFrame() {
-    g_block = g_blockNext.exchange(0);
+    g_block = g_blockNext.exchange(0) | inputOwnersBlock();  // B30: as the top input owner asks
     for (int i = 0; i < 4; i++) g_keyBlock[i] = g_keyBlockNext[i].exchange(0);
     g_blockAt = GetTickCount64();
 }
@@ -503,5 +851,7 @@ VH_API BOOL getPadState(VhPad* out) {
     if (!onScriptThread()) return memset(out, 0, sizeof(*out)), FALSE;  // pollPads may hook SDL: the tick's job
     pollPads();
     memcpy(out, &g_merged, sizeof(*out));
+    // B30: an owner under another sees a pad with nothing pressed or moved
+    if (inputOwnerWithheld(moduleOf(_ReturnAddress()))) memset(out, 0, sizeof(*out));
     return g_anyPad ? TRUE : FALSE;
 }

@@ -4,7 +4,7 @@
 
 Press `` ` `` in game. That's the key left of 1, unless [`ViceHook.ini`](INSTALL.md#vicehookini) moves it. Type a
 native's name and its arguments. The result shows up below it. Every call and result also goes to
-`ViceConsole.log`. So you end up with a record you can use to name the 4,700 natives that don't have a name yet.
+`ViceConsole.log`. So you end up with a record you can use to name the natives that don't have a name yet.
 While the console is open, keys don't reach the game or plugins.
 
 ```
@@ -30,9 +30,11 @@ Other commands:
 
 - `find TEXT`, `info NAME`, `# note` and `help`
 - `perf`: each plugin's time per frame, its average and the most in one frame (since 0.12.0)
+- `pools`: how full the ped, vehicle and object pools are, as in use / room
 - `call 0xID cells...` calls any id with raw cells
 - `peek ADDR|$n [bytes]`
 - `overlayshot` saves the overlay's next frame (menus, notifications) as `ViceOverlay.png` next to `ViceHook.dll`.
+- `frameshot` saves the next frame the game presents as `ViceFrame.png` next to `ViceHook.dll`. With `[overlay] in_frame=1` the overlay is in it. It works where the game's frames go through `dxgi.dll`'s swap chain.
   Since 0.6.0 it also works while the game isn't in front. It's there because a capture of the game window doesn't
   show the overlay.
 - `pad A [ms]` holds pad buttons down for a moment (150 ms unless given) on pad slot 0, a pad plugged in or not:
@@ -40,6 +42,8 @@ Other commands:
   plugins see them. It's for test scripts sending lines through the control pipe, where no keys file reaches.
   After the first press, or after `pad CONNECT`, slot 0 stays a connected pad with nothing pressed. larp polls an
   empty slot only now and then, so send `pad CONNECT` first and a press lands every time.
+  It holds the sticks too: `LX=`, `LY=`, `RX=` and `RY=` take a value from -1 to 1, up and right positive. So
+  `pad LX=-1 RT 3000` steers fully left with the throttle down for 3 seconds. Since 0.26.0.
 - `key F4 [ms]` holds keys down for a moment (150 ms unless given) for plugins such as ViceMenu, the game in front or
   not: `F1` to `F24`, `ENTER`, `ESC`, `BACK`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `TAB`, `SPACE`, `DELETE`, a letter or a
   digit, several at once. The game itself doesn't get them. It's for test scripts, like `pad`.
@@ -47,8 +51,29 @@ Other commands:
 - `spawn object|vehicle|ped KEY` creates one 3 m in front of you. `KEY` is a 64-bit model key, like one from
   `GET_ENTITY_MODEL veh`.
 - `tasktypes [token]`, `pin` and `unpin` are for the spawning research.
+- `money` prints the four balances on one line: `wallet $5919, stash $20000, checking not open, savings $0`.
+  Checking says `not open` for a save whose account the game hasn't opened yet (a $0 balance there would be a
+  guess) and `unreadable` when it can't be read. Since 0.20.0.
 - `cash` runs the story cheat `playercash`, the same as ViceMenu's "Add cash". It was added in 0.5.0 and works on
   build 1.0.2.1 only.
+- `bundle` zips the logs, the crash report, the settings, the plugin list and the versions for a bug report, and prints the
+  path. Nothing is sent. Since 0.21.0.
+- `plate get $n` and `plate set $n TEXT` read and set the plate text of the vehicle in `$n`. `_` in `TEXT` is a space. The text is
+  1 to 8 of `A` to `Z` and `0` to `9`, and a plate that is already drawn can't be changed. Since 0.21.0.
+- `updates` says whether the update check is on and what it found. `updates yes` and `updates no` answer it, and `updates check`
+  starts a pass (one at most each minute). See `[updates]` in [INSTALL.md](INSTALL.md#vicehookini). Since 0.21.0.
+- `rpfmod info | list | install PATH | uninstall NAME | job N` runs vicerpf mods. Each of the first four starts a job. `job N` gives
+  its state and vicerpf's last lines. What a job builds is used from the next start. Since 0.13.0.
+- `textures [add STORE OFFSET STORED SIZE FILE | replace STORE KEY PNG | remove ID]` swaps textures in the game's storage. It is for
+  testing. Since 0.25.0.
+- `phone` says how the phone's screen stands. `phone show LAYER` puts a recorded layer on it (as `phoneScreenShow`) and `phone hide`
+  gives the game's screen back. Since 0.24.0.
+- `pauserow [ID]` gives the state of a plugin's pause row on one line. It also works while the pause menu holds the scripts.
+  Since 0.28.1.
+- `settingstab` says how the Settings screen's tabs of plugins stand: sections added, screens built, tabs added and in the list, and the
+  current tab. It also works while the pause menu holds the scripts. Since next.
+- `cursor` says how the hidden mouse cursor stands. `cursor hide MS` keeps it hidden for that long (0 to 10000), and `cursor off`
+  gives the game window's own handling back. See `[ui] hide_cursor` in [INSTALL.md](INSTALL.md#vicehookini). Since next.
 
 ## The flow commands
 
@@ -174,8 +199,9 @@ Then `\\.\pipe\ViceHook` takes console lines, one per line, and answers each wit
 {"ok":true,"lines":["PLAYER_PED_ID() -> entity  [verified-medium]","1 found"]}
 ```
 
-`ok` is false when a line the command printed was an error. Each line runs on the script thread, as if typed into
-the console, so `reload`, native calls and `flow` all work. Only programs of your own Windows user on this PC can
+`ok` is false when a line the command printed was an error. Each line runs in the console's own script, as if typed
+into the console, the console open or closed, so `reload`, native calls and `flow` all work. Before 0.15.0 the lines
+ran outside any script, and native calls through the pipe were refused. Only programs of your own Windows user on this PC can
 connect; the pipe refuses other users and other computers. From PowerShell:
 
 ```powershell
@@ -183,3 +209,137 @@ $p = New-Object IO.Pipes.NamedPipeClientStream '.', 'ViceHook', 'InOut'
 $p.Connect(2000); $w = New-Object IO.StreamWriter $p; $r = New-Object IO.StreamReader $p
 $w.WriteLine('reload'); $w.Flush(); $r.ReadLine()
 ```
+
+### Checking a plugin in a running game
+
+`tools/live.py` uses the pipe to check a plugin without starting the game again. Start the game once with the pipe on
+and a test plugin whose word file says `hold` (`ViceHookTest.selftest` or `ViceMenu.selftest`). Then, after each
+build:
+
+```
+python tools/live.py run <mods folder> pipe --asi build\Release\ViceHookTest.asi
+```
+
+It copies the plugin in, writes the part's word to the word file, sends `reload`, and reads the part's `selftest`
+lines from `ViceHook.log` until it says done. It answers what the part asks for on the way: overlay and frame
+pictures through the pipe, window pictures with PrintWindow, key presses and pipe lines. Then it puts `hold` back.
+A part whose feature is something drawn asks for `selftest: fixedpic NAME [window|frame|overlay] [SECONDS]`
+before and after its change. The first one puts a scripted camera 3 m behind the player and 8 m up, looking at
+where the player stood, and the part's end takes it away, so both pictures show the same view. Before each picture
+it presses LB on the pad, so the game's idle camera doesn't hide the HUD, then waits SECONDS (2 unless given) for the
+change to show.
+The pause menu holds the game's scripts, so a part asks the script for what needs it open: `selftest: pausepic NAME`
+pictures the pause menu's list, and `selftest: pausemappic NAME` the map's index, its filter list. For that one the
+script presses BACK (the map, picture NAME-map), LEFT and RIGHT (the index on its first tab, NAME-01), then DOWN
+through the other tabs (NAME-02 on) until the first comes round again, and B twice back to the game. It writes
+`shots\NAME.done`, or `shots\NAME.none` with the reason. It tells each screen from the picture and tries each press
+up to 3 times. All of this is pad state through the pipe, no Windows key presses.
+`selftest: legendpic NAME` pictures the index's lists to be read, with nothing checked in them: each tab's own list
+(RIGHT into it, NAME-tab1 on, then LEFT, DOWN and RIGHT to the next), up to 8 or until the first comes round again.
+`selftest: legendpic NAME tab=K` opens only tab K's list and pictures it a page at a time (NAME-tabK-p1, then 10
+DOWNs, p2, up to 4 pages or until a page doesn't change).
+A part that needs the game in a known state first asks for a fixture: `selftest: fixture NAME [PLACE]`. The script
+sets it up through the pipe and checks it took, then writes `shots\NAME.done`, or `shots\NAME.none` with what didn't
+take:
+
+- `onfoot`: lets go of any seat, stool, scenario or vehicle (tasks cleared at once, detached, the load scene and
+  focus cleared, unfrozen), and stands the player at PLACE when given, once the world there has loaded
+- `penthouse` and `keys`: `onfoot` at those places (where the test save starts, and the Keys billboard's road)
+- `car`: `onfoot`, then the driver's seat of a car spawned beside the player
+- `pausemap`: the pause map open. The pause menu holds the part's own script until it closes, at the part's end
+- `checking`: the save has a BuckMe checking account, read with the console line `money`. A save is chosen at boot,
+  so this one only checks: start the live game on a save that has one (`live.ps1 start -Backup FOLDER`)
+
+PLACE is one of those names or `x,y,z`. Each takes about 3 s. The MCP server has the same as its `fixture` tool.
+Once the part is done, `tools/shotcheck.py` compares its pictures with their specs in `tests/shots` (`--specs`
+picks another folder). A picture that fails its spec, never came or has no spec fails the part.
+It exits 0 when the part passed. Plugins load from copies, so the file in the mods folder can be overwritten while the
+game runs. A changed `ViceHook.dll` still needs a restart.
+
+`python tools/live.py pipe GET_ENTITY_COORDS me false` sends one line and prints the answer.
+
+### Jobs for a second PC
+
+We run long in-game checks on a second PC from job files (a JSON file with `from`, `repo`, `commit`, `run`, `layers`
+and `boots`, dropped in its jobs folder). Before you queue one, run:
+
+```
+python tools/jobcheck.py my-job.json --home \\SECOND-PC\GTA6
+```
+
+It catches the setup faults that cost whole runs: a job name already used, a commit that isn't pushed, a part word the
+build doesn't have, `live.ps1` lines whose `-HookIni` differ between `start` and `run`, a part that needs
+`[vicerpf] exe=` and `game=` without them, a path the second PC doesn't have, and a `-Loose` folder with files at its
+top instead of one folder per mod (`loose\<mod>\stream\...`). It exits 1 on an error. To stop a job that has started,
+drop `NAME.cancel` beside its file; never remove or rename the file.
+
+### Which runs passed, and which checks are flaky
+
+`tools/results.py` keeps an index of a PC's runs, one JSON line per run: the job, commit, layer, ViceHook.dll and
+plugin hashes, verdict, counts, parts, time and each check's PASS or FAIL. It reads `live.ps1` and `rt.ps1` run
+folders, and a second PC's job folders with the runs inside them:
+
+```
+python tools/results.py index layers\results --pc main --out results-main.json
+python tools/results.py index \\SECOND-PC\GTA6\layers\results \\SECOND-PC\GTA6\runner\results --jobs \\SECOND-PC\GTA6\runner\jobs --pc second --out results-second.json
+python tools/results.py list results-main.json results-second.json --day 2026-12-19
+python tools/results.py flaky results-main.json results-second.json
+```
+
+A second index only reads folders that changed. `flaky` names each check that passed in one run and failed in
+another of the same build: the same commit, layer and file hashes. A check that differs between layers, or between
+a local build and a committed one, is not flaky.
+
+`tools/status.py` writes a status page of both PCs, a local HTML file that reloads itself: each PC's game.lock and free
+memory, the second PC's queue and its running job with the step it is on, and the last ten results of each.
+
+```
+python tools/status.py --here GTA6 --home \\SECOND-PC\GTA6 --out status.html
+```
+
+It writes the page again every 15 s (`--every`). The second PC's memory comes from its `runner\status.txt`, which it
+writes between steps, so the page shows how old that line is and marks it stale after 30 minutes.
+
+### For programs: where, log, lua, menu
+
+These console lines are there mostly for programs on the pipe, and work typed too:
+
+- `where` prints the mods folder and the path of `ViceHook.log`.
+- `log [N] [TEXT]` prints the last N lines of `ViceHook.log` (20 when N is left out, up to 500), only those holding
+  TEXT when it's given.
+- `lua CODE` runs CODE in the game's Lua host (`ViceLua.asi`, or ViceMenu with its Lua mods on) in a fresh sandbox,
+  with the `vh` API a mod gets, and prints what it printed and returned. It waits up to 5 s. A program sends code of
+  several lines as `lua b64:` and the code in base64, since a pipe line is one line.
+- `lua @MOD CODE` runs CODE inside the running Lua mod MOD instead (its folder name: letters, digits, `_`, `-` and
+  `.`), so it sees and can change that mod's globals: `lua @clock-hud return shown`. With base64 it's
+  `lua @MOD b64:...`. A Lua host older than this answers from a fresh sandbox, and the line says so.
+- `menu` prints the menu tree: each plugin menu page (`menuPageAdd`) as one JSON line with its items, then ViceMenu's
+  own pages and the page it shows now, as one JSON line, when ViceMenu answers within 1 s.
+
+### MCP server
+
+`tools/mcp.py` is an MCP server over the pipe, so an AI coding tool or an editor that speaks MCP can work with the
+running game. It needs Python 3 and nothing else. In Claude Code:
+
+```
+claude mcp add vicehook -- python C:\path\to\vicehook\tools\mcp.py
+```
+
+Its tools: `console` (any console line), `native` (one native by name), `lua` (with `mod`, inside a running Lua
+mod), `log`, `menu` (the menu tree), `picture` (the overlay, the
+presented frame or the game window as a PNG), `reload` (copy new `.asi` files in and reload), `run_part` (one part
+of a test plugin's self-test, as `tools/live.py` runs it) and `fixture` (a named ready state, as a part's
+`selftest: fixture`). For scripts that drive and watch the game there are also `player` (where the player is, and a
+teleport), `world` (the clock and the weather, read and set), `stats` (frame time, the pools, the game's memory and
+each plugin's time), `log_stream` (the log's new lines since the last call, filtered, waiting for some), `pad` (a
+sequence of pad presses and waits) and `wait_until` (a log line or a native's answer, up to a timeout, in place of a
+fixed sleep). `python tools/mcp.py selftest` checks it against a stand-in for the game.
+
+vicerpf has an MCP server too, for the game's archives. Add both and one client can read a file out of an archive,
+pack a mod, and check it in the running game:
+
+```
+claude mcp add vicerpf -- C:\path\to\vicerpf.exe mcp C:\path\to\game --out C:\path\to\work
+```
+
+vicerpf's `pack` and `patch` write only below `--out`, never into the game folder.

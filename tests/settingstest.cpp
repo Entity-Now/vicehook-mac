@@ -8,12 +8,14 @@
 #include "../menu/hash64.h"
 #include "../menu/profiles.h"
 #include "../menu/modlist.h"
+#include "../menu/zipread.h"
 #include "../menu/weaponlist.h"
 #include "../menu/spawnlist.h"
 #include "../menu/placelist.h"
 #include "../menu/interiornames.h"
 #include "../menu/weatherlist.h"
 #include "../menu/scenariolist.h"
+#include "../menu/cliplist.h"
 #include "../menu/interiorlabels.h"
 
 #include <set>
@@ -232,6 +234,48 @@ int main() {
                   "profiles written and read back");
         }
 
+        // #78: ViceMenu's own zip reader, for Wine and Proton, which have no tar.exe. A zip Python's zipfile made: a
+        // folder, a deflated main.lua and a stored README.
+        {
+            const std::string z(
+                "\x50\x4b\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00"
+                "\x00\x00\x73\x63\x72\x69\x70\x74\x73\x2f\x50\x4b\x03\x04\x14\x00\x00\x00\x08\x00\x94\x11\x92\x5d\x6c\x0a\x62\xaa"
+                "\x2d\x00\x00\x00\x57\x03\x00\x00\x16\x00\x00\x00\x73\x63\x72\x69\x70\x74\x73\x2f\x72\x61\x64\x69\x6f\x2f\x6d\x61"
+                "\x69\x6e\x2e\x6c\x75\x61\xd3\xd5\x55\x48\x54\x28\x4a\x4c\xc9\xcc\x57\xc8\xcd\x4f\xe1\x2a\xcb\xd0\xcb\xc9\x4f\xd7"
+                "\x50\x2a\x2e\x49\x2c\xc9\xcc\xcf\x53\x50\x4d\x51\xd2\x1c\x15\x1c\x15\x1c\x15\x24\x4d\x10\x00\x50\x4b\x03\x04\x14"
+                "\x00\x00\x00\x00\x00\x94\x11\x92\x5d\xcf\x62\x20\x19\x05\x00\x00\x00\x05\x00\x00\x00\x18\x00\x00\x00\x73\x63\x72"
+                "\x69\x70\x74\x73\x2f\x72\x61\x64\x69\x6f\x2f\x52\x45\x41\x44\x4d\x45\x2e\x74\x78\x74\x70\x6c\x61\x69\x6e\x50\x4b"
+                "\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00"
+                "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00\x73\x63\x72\x69\x70\x74\x73\x2f\x50\x4b\x01\x02"
+                "\x14\x00\x14\x00\x00\x00\x08\x00\x94\x11\x92\x5d\x6c\x0a\x62\xaa\x2d\x00\x00\x00\x57\x03\x00\x00\x16\x00\x00\x00"
+                "\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x26\x00\x00\x00\x73\x63\x72\x69\x70\x74\x73\x2f\x72\x61\x64\x69\x6f\x2f"
+                "\x6d\x61\x69\x6e\x2e\x6c\x75\x61\x50\x4b\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x94\x11\x92\x5d\xcf\x62\x20\x19"
+                "\x05\x00\x00\x00\x05\x00\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x87\x00\x00\x00\x73\x63"
+                "\x72\x69\x70\x74\x73\x2f\x72\x61\x64\x69\x6f\x2f\x52\x45\x41\x44\x4d\x45\x2e\x74\x78\x74\x50\x4b\x05\x06\x00\x00"
+                "\x00\x00\x03\x00\x03\x00\xc0\x00\x00\x00\xc2\x00\x00\x00\x00\x00",
+                408);
+            std::vector<vm::ZipEntry> es;
+            std::string why, main, readme;
+            check(vm::zipEntries(z, &es, &why) && es.size() == 3 && es[0].name == "scripts/" && es[1].name == "scripts/radio/main.lua" &&
+                      es[1].method == 8 && es[2].method == 0,
+                  "zip reader: the entries of a zip, deflated and stored");
+            std::string want = "-- a radio mod\n";
+            for (int i = 0; i < 40; i++) want += "vh.log(\"station %d\")\n";
+            check(es.size() == 3 && vm::zipRead(z, es[1], &main, &why) && main == want, "zip reader: a deflated file comes out whole");
+            check(es.size() == 3 && vm::zipRead(z, es[2], &readme, &why) && readme == "plain", "zip reader: a stored file");
+            std::string bad = z;
+            bad[bad.find("plain")] = 'P';  // the stored file's bytes, not its CRC
+            check(es.size() == 3 && !vm::zipRead(bad, es[2], &readme, &why) && why.find("CRC-32") != std::string::npos,
+                  "zip reader: a changed file is refused by its CRC-32");
+            check(!vm::zipEntries("not a zip at all, but long enough to look", &es, &why) && why == "no zip end record",
+                  "zip reader: not a zip");
+            const std::string made = vm::zipStore({{"scripts/m/main.lua", "x = 1\n"}, {"vicemod.json", "{}"}});
+            std::string got;
+            check(vm::zipEntries(made, &es, &why) && es.size() == 2 && es[0].name == "scripts/m/main.lua" &&
+                      vm::zipRead(made, es[0], &got, &why) && got == "x = 1\n",
+                  "zip writer: a zip it makes reads back");
+        }
+
         // M10: what the Mods page installs from a zip, and the versions it reads.
         {
             auto lua = planZip({"scripts/", "scripts/radio/", "scripts/radio/main.lua", "scripts/radio/util.lua"}, "");
@@ -354,6 +398,10 @@ int main() {
         check(!parseLanguage("Player\tSpieler\n", none) && !parseLanguage("# language: X\n", none),
               "languages: a file without a language name or a code is not a language");
     }
+    // Animation names as the game's scripts push them (M14): the kneel dictionary's clip "base"
+    check(joaat("base") == 0x44E21C90u && joaat("BASE") == 0x44E21C90u &&
+              joaat("gameplay@creatures@land@reptile@alligator@melee@attack@land") == 0x3BF978D0u,
+          "animations: names hash as the game's scripts give them");
     // The menu's rows under the mouse (M3): rows start at 0.2, 0.05 high; 14 shown from row 10
     check(menuRowAt(0.19f, 0.2f, 0.05f, 10, 14) == -1 && menuRowAt(0.2f, 0.2f, 0.05f, 10, 14) == 10 &&
               menuRowAt(0.26f, 0.2f, 0.05f, 10, 14) == 11 && menuRowAt(0.2f + 14 * 0.05f + 0.001f, 0.2f, 0.05f, 10, 14) == -1,
@@ -362,6 +410,20 @@ int main() {
               menuFirstRow(5, 10, 40, 14) == 5 && menuFirstRow(5, 30, 40, 14) == 23 && menuFirstRow(30, 35, 40, 14) == 26 &&
               menuFirstRow(3, 5, 10, 14) == 0,
           "mouse: the first row shown: centred on the cursor, where the wheel put it while the cursor is in view, never past the end");
+    {   // The wheel: a long page scrolls 3 rows a notch with the cursor kept in view; a page that fits moves the cursor
+        int f = 10, c = 12;
+        menuWheel(-1, f, c, 40, 14);
+        int f2 = 0, c2 = 3;
+        menuWheel(-2, f2, c2, 40, 14);
+        int f3 = 0, c3 = 2;
+        menuWheel(1, f3, c3, 8, 14);
+        int f4 = 0, c4 = 7;
+        menuWheel(-3, f4, c4, 8, 14);
+        int f5 = 0, c5 = 0;
+        menuWheel(2, f5, c5, 8, 14);
+        check(f == 13 && c == 13 && f2 == 6 && c2 == 6 && c3 == 1 && f3 == 0 && c4 == 7 && c5 == 0,
+              "mouse: the wheel scrolls a long page 3 rows a notch, and moves the cursor on a page that fits");
+    }
     // Favourite options (M2): the names round trip; empty names, repeats and more than the cap are dropped
     std::vector<std::string> favNames = splitNames(" God mode |Speedometer||God mode|Freeze clock", 10);
     check(favNames == std::vector<std::string>{"God mode", "Speedometer", "Freeze clock"} &&
@@ -510,8 +572,8 @@ int main() {
         int regions = 0;
         bool everyKind = true;
         for (int k = 0; k < static_cast<int>(std::size(kinds)); k++) k < 7 ? regions += kinds[k] : everyKind &= kinds[k] > 0;
-        check(regions == 1144 && std::size(kPlaces) >= 2757 && everyKind && named >= 96 && onMap && kinds[3] == 52 && kinds[4] == 182,
-              "places: 1,144 map regions, 2,757 or more with the activity spots, every kind, 96 or more named, on the map");
+        check(regions == 1086 && std::size(kPlaces) >= 2757 && everyKind && named >= 94 && onMap && kinds[3] == 50 && kinds[4] == 172,
+              "places: 1,086 map regions with ground, 2,757 or more with the activity spots, every kind, 94 or more named, on the map");
         // and the interiors' names (tools/interiornames.py): sorted by key, and the one seen in game names right
         bool sorted = true, seen = false;
         for (size_t i = 0; i < std::size(kInteriorNames); i++) {
@@ -535,6 +597,19 @@ int main() {
                 for (int g = 0; g < sh.count; g++)
                     for (int i = 0; i < sh.groups[g].count; i++) bad += vm::name64(sh.groups[g].models[i].name) != sh.groups[g].models[i].key;
             check(bad == 0, "spawn by name: every prop name hashes to its key");
+        }
+        // M15: the menu's own regeneration: x10 for 8 s at 60 frames a second gives 80 points, capped at the max; a
+        // frame half a minute late gives no more than half a second's worth; Off gives none
+        {
+            float carry = 0.f;
+            int h = 100;
+            for (int f = 0; f < 480; f++) h = vm::regenStep(carry, 10.f, 1.f / 60.f, h, 400);
+            float c2 = 0.f, c3 = 0.f;
+            const int late = vm::regenStep(c2, 10.f, 30.f, 100, 400), capped = vm::regenStep(c3, 10.f, 0.5f, 398, 400);
+            float c4 = 0.f;
+            const int off = vm::regenStep(c4, 0.f, 8.f, 100, 400);
+            check(h >= 179 && h <= 180 && late == 105 && capped == 400 && off == 100,
+                  "regeneration: 10 points a second, capped at the max, no burst after a pause, none when off");
         }
         // M16: loadouts in ViceMenu.ini read back as written; a bad row is counted, not read; 20 at most
         {
@@ -581,6 +656,18 @@ int main() {
             for (int i = 0; i < g.count; i++) scen++, scenNamed &= g.items[i].name[0] != 0, scenHashes.insert(g.items[i].hash);
         check(scen >= 742 && std::size(kScenarioGroups) == 20 && scenNamed && static_cast<int>(scenHashes.size()) == scen,
               "animations: 742 or more scenarios in 20 categories, each named, no hash twice");
+    {   // Clips (M14): the game's own, by group; every dictionary has a clip and none is named twice
+        int clips = 0, dicts = 0, bad = 0;
+        std::set<std::string> seen;
+        for (const ClipGroup& g : kClipGroups)
+            for (int i = 0; i < g.count; i++, dicts++) {
+                const std::string all = g.dicts[i].clips;
+                bad += all.empty() || !seen.insert(g.dicts[i].dict).second;
+                clips += 1 + static_cast<int>(std::count(all.begin(), all.end(), '|'));
+            }
+        check(clips >= 1424 && dicts >= 6000 && std::size(kClipGroups) == 6 && bad == 0,
+              "animations: 1,424 or more clips in 6 groups, every dictionary once with a clip");
+    }
     }
 
     printf(g_fail ? "FAIL: %d\n" : "PASS\n", g_fail);
