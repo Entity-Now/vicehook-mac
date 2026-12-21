@@ -1455,6 +1455,10 @@ static WinMacOverlayFn getWinMacOverlay() {
         g_winmacChecked = true;
         HMODULE exe = GetModuleHandleW(nullptr);
         if (exe) {
+            // If WinMac provides the official ViceHook v0.28+ `winmac_overlay_*` API, present.cpp owns slot 3.
+            if (GetProcAddress(exe, "winmac_overlay_register")) {
+                return nullptr;
+            }
             g_winmacOverlay = reinterpret_cast<WinMacOverlayFn>(
                 GetProcAddress(exe, "winmac_external_overlay_submit"));
             if (g_winmacOverlay) {
