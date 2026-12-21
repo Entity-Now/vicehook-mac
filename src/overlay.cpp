@@ -815,6 +815,66 @@ HRESULT paintArea(ID2D1RenderTarget* rt, IDWriteFactory* dw, IWICImagingFactory*
 
 using WinMacOverlayFn = void(__stdcall*)(uint32_t win_w, uint32_t win_h, int32_t x, int32_t y,
                                          uint32_t w, uint32_t h, uint32_t pitch, const uint8_t* bgra);
+
+// Minimal C ABI v1 mirror of Florida Driving Sim's FdsModHostApi (docs/mod-bridge.md).
+struct FdsModHostApiV1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t game_image_base;
+    uint64_t game_image_size;
+    const char* build_name;
+    const char* build_hash;
+    const char* mods_dir;
+    const char* data_dir;
+    uint64_t (*get_game_hwnd)(void);
+    int32_t (*get_viewport_size)(uint32_t* out_w, uint32_t* out_h);
+    void (*log)(uint32_t level, const char* mod_name, const char* message);
+    int32_t (*overlay_submit)(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t stride, uint32_t flags);
+    int32_t (*overlay_submit_rect)(const uint8_t* pixels, uint32_t tex_w, uint32_t tex_h,
+                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                   uint32_t stride, uint32_t flags);
+    int32_t (*overlay_set_visible)(uint32_t visible);
+    int32_t (*overlay_clear)(void);
+};
+constexpr uint32_t kFdsOverlayPremulBgra = (1u << 0) | (1u << 1);
+static const FdsModHostApiV1* g_fdsApi = nullptr;
+
+static void __stdcall fdsOverlaySubmit(uint32_t win_w, uint32_t win_h, int32_t x, int32_t y,
+                                       uint32_t w, uint32_t h, uint32_t pitch, const uint8_t* bgra) {
+    if (!g_fdsApi) return;
+    static uint32_t s_tw = 0, s_th = 0;
+    static uint32_t s_px = 0, s_py = 0, s_pw = 0, s_ph = 0;
+    static std::vector<uint8_t> s_zeros;
+    if (!bgra || w == 0 || h == 0 || win_w == 0 || win_h == 0) {
+        if (g_fdsApi->overlay_set_visible) g_fdsApi->overlay_set_visible(0);
+        if (g_fdsApi->overlay_clear) g_fdsApi->overlay_clear();
+        s_tw = s_th = s_px = s_py = s_pw = s_ph = 0;
+        return;
+    }
+    const uint32_t ux = x > 0 ? static_cast<uint32_t>(x) : 0;
+    const uint32_t uy = y > 0 ? static_cast<uint32_t>(y) : 0;
+    if (ux >= win_w || uy >= win_h) return;
+    const uint32_t cw = std::min(w, win_w - ux);
+    const uint32_t ch = std::min(h, win_h - uy);
+    if (cw == 0 || ch == 0) return;
+
+    if (s_tw == win_w && s_th == win_h && s_pw > 0 && s_ph > 0 &&
+        (s_px < ux || s_py < uy || s_px + s_pw > ux + cw || s_py + s_ph > uy + ch)) {
+        const size_t need = static_cast<size_t>(s_pw) * 4 * s_ph;
+        if (s_zeros.size() < need) s_zeros.assign(need, 0);
+        g_fdsApi->overlay_submit_rect(s_zeros.data(), win_w, win_h, s_px, s_py, s_pw, s_ph,
+                                      s_pw * 4, kFdsOverlayPremulBgra);
+    }
+    g_fdsApi->overlay_submit_rect(bgra, win_w, win_h, ux, uy, cw, ch, pitch, kFdsOverlayPremulBgra);
+    if (g_fdsApi->overlay_set_visible) g_fdsApi->overlay_set_visible(1);
+    s_tw = win_w;
+    s_th = win_h;
+    s_px = ux;
+    s_py = uy;
+    s_pw = cw;
+    s_ph = ch;
+}
+
 static WinMacOverlayFn g_winmacOverlay = nullptr;
 static bool g_winmacChecked = false;
 static WinMacOverlayFn getWinMacOverlay() {
@@ -824,7 +884,26 @@ static WinMacOverlayFn getWinMacOverlay() {
         if (exe) {
             g_winmacOverlay = reinterpret_cast<WinMacOverlayFn>(
                 GetProcAddress(exe, "winmac_external_overlay_submit"));
-            if (g_winmacOverlay) vhLog("overlay: using WinMac Metal panel bridge (no Win32 overlay window)");
+            if (g_winmacOverlay) {
+                vhLog("overlay: using WinMac Metal panel bridge (no Win32 overlay window)");
+            } else {
+                using FdsGetApiFn = const FdsModHostApiV1*(__cdecl*)(void);
+                auto getFds = reinterpret_cast<FdsGetApiFn>(GetProcAddress(exe, "FdsGetModHostApi"));
+                const FdsModHostApiV1* api = getFds ? getFds() : nullptr;
+                if (!api) {
+                    char buf[64]{};
+                    if (GetEnvironmentVariableA("FDS_MOD_HOST_API", buf, sizeof buf) > 0) {
+                        uintptr_t ptr = 0;
+                        if (std::sscanf(buf, "%zx", &ptr) == 1 && ptr)
+                            api = reinterpret_cast<const FdsModHostApiV1*>(ptr);
+                    }
+                }
+                if (api && api->abi_version >= 1 && api->overlay_submit_rect) {
+                    g_fdsApi = api;
+                    g_winmacOverlay = &fdsOverlaySubmit;
+                    vhLog("overlay: using Florida Driving Sim Direct-Metal mod bridge (no Win32 overlay window)");
+                }
+            }
         }
     }
     return g_winmacOverlay;
