@@ -1811,11 +1811,7 @@ VH_API void unloadHandlerRegister(HMODULE module, void (*handler)()) {
 
 VH_API void scriptWait(DWORD ms) {
     Script* s = g_current;
-<<<<<<< HEAD
     if (!s || !s->sp || GetCurrentThreadId() != g_tickThread) return;
-=======
-    if (!s || !s->fiber || currentFiber() != s->fiber) return;  // not inside a script fiber (an unload handler: no fiber)
->>>>>>> upstream/main
     s->wakeAt = GetTickCount64() + ms;
     vhSwapCtx(&s->sp, g_tickSp);
 }

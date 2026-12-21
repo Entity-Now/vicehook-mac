@@ -337,7 +337,13 @@ std::vector<BlurPass> copyBlurs(Chain& c, UINT i, const std::vector<OverlayBlur>
     if (!c.blurFx) {
         if (FAILED(hr = c.dc->CreateEffect(CLSID_D2D1GaussianBlur, &c.blurFx))) return drop(bb), logBlurFailure("make the blur effect", hr), passes;
         c.blurFx->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
-        c.blurFx->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);
+        c.blurFx->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+#ifdef D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+                           D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+#else
+                           UINT32(1)
+#endif
+        );
     }
     for (const OverlayBlur& b : blurs) {
         const float px = std::clamp(b.strength * c.height, 0.f, 250.f);
